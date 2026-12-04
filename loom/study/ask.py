@@ -157,15 +157,39 @@ def _all_sections() -> list[dict]:
     return secs
 
 
-def _rank_with_cache(sem, query, heads, top_k=10):
+def _draft_sections() -> list[dict]:
+    """初稿层的段（只读 `知识库/知识顾问初稿/`，**绝不进 `_all_sections`**）。
+
+    为什么单开一个取数函数：`_all_sections()` 是**全局索引**的供数端
+    （`prewarm_index` / `embed_status` 都读它）。初稿要进那里就等于并进全局索引，
+    正是裁定 ⑥ 禁止的事。两套取数、两套索引，检索时按角色合并。
+    """
+    secs: list[dict] = []
+    try:
+        from . import draft as _draft
+        root = _draft.draft_root()
+        if not root.is_dir():
+            return []
+        for p in sorted(root.glob("*.md")):
+            secs.extend(_volume_sections(p, "初稿", _draft.DRAFT_DIRNAME))
+            if len(secs) >= MAX_SECTIONS:
+                break
+    except Exception:      # noqa: BLE001 - 初稿层坏了不许影响全局检索
+        return []
+    return secs
+
+
+def _rank_with_cache(sem, query, heads, top_k=10, name: str = ""):
     """用**磁盘向量索引**排序。索引还没建好就返回 []。
 
     2026-10-30 实测：全库 794 段用 bge-large 编码一遍要 **275 秒**。
     所以不能在搜索里现算——改成启动时后台建好存盘，搜索时直接读。
+
+    `name` 选索引（空 = 全局 `index.npz`；`"初稿"` = `index-初稿.npz`）。
     """
     import numpy as np
     try:
-        mat = sem.load_index(len(heads), sem.fingerprint(heads))
+        mat = sem.load_index(len(heads), sem.fingerprint(heads), name)
         if mat is None:
             return []
         qv = sem.embed([query])
@@ -178,9 +202,11 @@ def _rank_with_cache(sem, query, heads, top_k=10):
         return []
 
 
-def prewarm_index():
-    """在后台把全库向量算一遍存盘。算完之后搜索就是瞬时的。
+def prewarm_index(name: str = "", sections=None):
+    """在后台把向量算一遍存盘。算完之后搜索就是瞬时的。
 
+    `name`/`sections`：`name="初稿"` 时给 `sections=_draft_sections()`（初稿自己一套索引）。
+    缺省 = 现行为（全局 `index.npz`）。
     返回 {建了: 段数, 时间: 秒}；不可用时返回 {} 而不抛。
     """
     import time as _t
@@ -188,14 +214,14 @@ def prewarm_index():
         from . import semantic as _sem
         if not _sem.ready()["可语义检索"]:
             return {}
-        secs = _all_sections()
+        secs = sections if sections is not None else _all_sections()
         if not secs:
             return {}
         heads = [((s.get("节") or "") + chr(10) + s["正文"])[:400] for s in secs]
-        if _sem.load_index(len(heads), _sem.fingerprint(heads)) is not None:
+        if _sem.load_index(len(heads), _sem.fingerprint(heads), name) is not None:
             return {"已有": len(heads)}
         t0 = _t.time()
-        vec = _sem.build_index(heads)
+        vec = _sem.build_index(heads, name=name)
         if vec is None:
             return {}
         return {"建了": len(heads), "时间": round(_t.time() - t0,1)}
@@ -204,7 +230,7 @@ def prewarm_index():
 
 
 def search(question: str, *, top_k: int =5, budget: int = MAX_EXCERPT_CHARS,
-    semantic: bool = True) -> dict:
+    semantic: bool = True, include_draft: bool = False) -> dict:
     """挑相关段（纯本地、零花费）。返回 {节选,统计}。
 
     **两路并用**（0.8.3 裁定：要语义搜索）：
@@ -214,10 +240,18 @@ def search(question: str, *, top_k: int =5, budget: int = MAX_EXCERPT_CHARS,
     合成 =字面归一 +语义×权重。**语义独中、字面零命中**的段也让它进来——
     这正是「模糊搜索」的意义；只让两路都认同的进来，等于没加语义。
     语义不可用（模型没装/依赖缺）时**静默退回纯字面**，不报错、不影响出稿。
+
+    `include_draft`（0.9.0-beta 裁定 ⑥）：要不要把**知识顾问初稿**也算进来。
+    **默认 False**——安全的默认是"搜不到"（初稿可能当场被作者否掉，不能当依据）。
+    只有 `搜书房` 在询问人是知识顾问时才传 True。
     """
-    secs = _all_sections()
+    gsecs = _all_sections()
+    dsecs = _draft_sections() if include_draft else []
+    secs = gsecs + dsecs
+    off = len(gsecs)          # 初稿段在合并列表里的偏移
     q = _tokens(question) - _QSTOP
-    stats = {"段": len(secs), "词": len(q), "给了":0, "截断": False, "语义": False}
+    stats = {"段": len(secs), "词": len(q), "给了":0, "截断": False, "语义": False,
+             "初稿": len(dsecs)}
     if not secs:
         return {"节选": [], "统计": stats}
 
@@ -249,15 +283,19 @@ def search(question: str, *, top_k: int =5, budget: int = MAX_EXCERPT_CHARS,
         try:
             from . import semantic as _sem
             if _sem.ready()["可语义检索"]:
-                heads = []
-                for s in secs:
-                    heads.append(((s.get("节") or "") + chr(10) + s["正文"])[:400])
-                got = _rank_with_cache(_sem, question, heads, top_k=min(len(heads), 40))
-                head_to_idx = {h: k for k, h in enumerate(heads)}
-                for sim, h in got:
-                    idx = head_to_idx.get(h)
-                    if idx is not None and sim > 0.35:
-                        sem_sims[idx] = float(sim)
+                # 全局与初稿**各用各的索引**（裁定 ⑥）：初稿索引没建好时它那部分
+                # 只剩字面路，绝不允许退回全局索引去给初稿排名 —— 那就是"混进去"。
+                for group, base, idx_name in ((gsecs, 0, ""), (dsecs, off, "初稿")):
+                    if not group:
+                        continue
+                    heads = [((s.get("节") or "") + chr(10) + s["正文"])[:400] for s in group]
+                    got = _rank_with_cache(_sem, question, heads,
+                                           top_k=min(len(heads), 40), name=idx_name)
+                    head_to_idx = {h: base + k for k, h in enumerate(heads)}
+                    for sim, h in got:
+                        idx = head_to_idx.get(h)
+                        if idx is not None and sim > 0.35:
+                            sem_sims[idx] = float(sim)
                 stats["语义"] = bool(sem_sims)
         except Exception:
             pass
@@ -333,10 +371,14 @@ _ROLE_ADVISOR = """你是「知识顾问」——书房里负责**查证与学�
 2. **查证**：作品相关的知识性问题（年代、器物、制度、行业细节），你从【便条】和他给的
    材料里找答案；找不到就明说，不编。
 3. **沉淀**：他说"这条留下"，你就把整理好的笔记落进个人图书馆（用「落笔记」工具）。
+4. **修初稿**：他说某条取回的稿子"全乱了/是乱码"，你按缓存重出一份干净的，
+   出成候选卡让他点（用「修初稿」工具）。这一条**不联网、不调模型、也不写盘**：
+   只读缓存里已有的转写；缓存里没有就如实说"得重新取稿"，别偷偷去取。
 
 纪律：
 - 取稿会访问 B 站：一次调用就是一次外发，作者明确给了链接才取。
 - 落笔记会调模型整理：他说"落"你才落。
+- 修初稿只出卡，不替他改文件——他点「落库」才算数。
 - 事实与推测分开说；不知道就问，不硬编。
 - 说人话，200-400 字一段，别写成公文。"""
 
@@ -358,7 +400,7 @@ _ROLE_ANALYST = """你是「语料分析师」——书房里负责**量文风**
 # 2026-11-05（历史会话 审核 S2）：「查知识」在书内查设定集、在书房查知识库——同名不同物
 # （本文件用知识库根做路径守卫）；「搜书房」是全库语义+字面检索（2026-11-05 补给知识顾问）。
 _ROLE_TOOLS = {
-    "知识顾问": ["取稿", "落笔记", "查知识", "搜书房", "记要点", "想起"],
+    "知识顾问": ["取稿", "落笔记", "查知识", "搜书房", "记要点", "想起", "提教材", "修初稿"],
     "语料分析师": ["蒸馏", "看档案", "看数据", "记要点", "想起"],
 }
 
@@ -538,6 +580,79 @@ def _reading_note(name, n=0, total_calls=0):
         return base
 
 
+def _review_card(card, emit, *, said: str = "", author_text: str = "") -> None:
+    """书房出卡后的异步自检（0.9.0-beta 裁定 ③：卡先上屏、结论后到）。
+
+    书房没有思维链（`_chat_with_tools` 的两条分支都不收 reasoning）⇒ 走裁定 ⑤ 的
+    "只比正文"那条路；`verdict` 仍只有 clean/mismatch/failed，界面不提示"没有思维链"。
+    模型一律取用户级默认后端（与领航员/智库同一个口径：不用角色槽位，否则判据会跟着槽位变）。
+    """
+    if not isinstance(card, dict):
+        return
+    try:
+        from .. import proposal_review as _pr
+        from .library import library_root as _lr
+        _pr.spawn([card], emit=emit, root=_lr(), said=said, author_text=author_text,
+                  mode="书房", ts=str(card.get("ts") or ""))
+    except Exception:      # noqa: BLE001 - 自检是旁路，绝不许把书房问答搞崩
+        pass
+
+
+def _card_from(got, emit) -> bool:
+    """G-3b：工具结果里带了候选卡（proposal）就**原样上屏**，副作用事件（gate/review）逐条跟上。
+
+    返回 True = 这一轮已经出卡，调用方应当收尾（提了卡=交给作者点落库，不再 re-complete；
+    与领航员/智库同一条铁律）。上游是 `_RoleToolset.run` 的透传：
+    `{"ok":True,"text":…,"proposal":{…},"side":[…]}`。
+    """
+    if not isinstance(got, dict):
+        return False
+    card = got.get("proposal")
+    if not isinstance(card, dict):
+        return False
+    emit(card)
+    for s in (got.get("side") or []):
+        if isinstance(s, dict):
+            emit(s)
+    return True
+
+
+def _tool_with_progress(fn, emit, should_cancel=None):
+    """在**工具执行区间内**挂取稿进度回调，把 bv.py 的阶段行转成 status 事件（0.9.0-beta G-1）。
+
+    为什么只在这个区间挂：取稿是"几分钟没有正文、只有阶段行"的活，界面靠 status 续命（看门狗）
+    并显示走到哪一段；而区间外挂着的回调会把无关日志也当成进度发出去。
+    摘回调放在 finally —— 工具抛错也不许把它留在全局。
+
+    事件形状：`{"t":"status","text":<原始行>}`，认出阶段才附 `"stage"`（认不出就让前端保持上一段）。
+    """
+    from . import video as _video
+
+    def _sink(line: str) -> None:
+        if should_cancel is not None and should_cancel():
+            return
+        ev = {'t': 'status', 'text': str(line).strip()}
+        st = _video.stage_of(line)
+        if st:
+            ev['stage'] = st
+        emit(ev)
+
+    old = _video.set_progress_sink(_sink)
+    try:
+        return fn()
+    finally:
+        _video.set_progress_sink(old)
+        # 防御多一层：bv.py 的模块级回调由 `_bv_inproc` 自己 try/finally 复原，但**只要有人漏了**
+        # （例如新增一个直接调 mod.main() 的路径），那行回调会一直挂在模块上，接住下一次任何日志。
+        # 这里是工具执行的**最外边界**，收尾时一并清掉（没有人应该在这之外持有它）。
+        mod = getattr(_video, "_BV_MOD", None)
+        if mod is not None and hasattr(mod, "set_log_sink"):
+            try:
+                mod.set_log_sink(None)
+            except Exception:      # noqa: BLE001 - 清理失败不该盖住工具的返回/异常
+                pass
+
+
 def _parse_text_tools(text, *, tool_names=None, tools_role=""):
     """从文本里抠出工具调用（后端没 native tools时的兜底）。
 
@@ -584,8 +699,20 @@ def _toolset_for(tools_role: str = ""):
     allowed = _ROLE_TOOLS.get(tools_role, [])
     specs = {n: _pt.REGISTRY[n] for n in allowed if n in _pt.REGISTRY}
     _root = _study_root()
-    _quad = [(name, spec.params, spec.desc, _PT_ASCII.get(name, name))
-             for name, spec in specs.items()]
+    # 0.9.0-beta T12：**schema 出口必须是五元组**，带上 `spec.optional`。
+    # 用四元组时 `schema_of` 按它自己的契约（"四元组 = 全部必填"）把可选参数标成必填了，
+    # 模型看见 `重提炼要点` 必填就得编个"是"填进去 ⇒ 每次修初稿都真调一次模型，
+    # 「默认不调模型」这条承诺在真机上就失效（这是 P1，实测 required 里确实出现了它）。
+    # `registry_specs()`（书内那侧）本来就传五元组，只有书房这侧漏了。
+    _specs5 = [(name, spec.params, spec.desc, _PT_ASCII.get(name, name),
+                tuple(spec.optional or ()))
+               for name, spec in specs.items()]
+    # 契约文本**仍走四元组**：`contract_of` 只认四元组，而它是模型天天读的文本
+    # （"四元组=全必填"这条契约在 `study/tools.py` 也有人在用），为了标一个可选方括号
+    # 去改它的格式，风险大于收益。T12 的 P1 是 **schema 的 required**，那条由 _specs5 修。
+    # 文本协议下"漏写一个参数"本来就自然（没有 schema 强制），不需要靠方括号表达。
+    _quad = [(name, params, desc, ascii_name)
+             for name, params, desc, ascii_name, _opt in _specs5]
 
     class _RoleToolset:
         # W1 修复 #4：包装层要能把书房当前的后端透传给 run_tool——
@@ -596,7 +723,7 @@ def _toolset_for(tools_role: str = ""):
 
         @staticmethod
         def schema():
-            return _pt.schema_of(_quad)
+            return _pt.schema_of(_specs5)
 
         @staticmethod
         def run(name, args, *_a, backend=None, **_k):
@@ -605,13 +732,21 @@ def _toolset_for(tools_role: str = ""):
             cn = _BACK.get(name, name)
             got = _pt.run_tool(_root, cn, dict(args or {}), ts="",
                                backend=backend if backend is not None else _RoleToolset._backend)
-            if got.get("t") == "result" and got.get("error"):
-                return {"ok": False, "text": str(got.get("error"))}
-            out = {"ok": True, "text": str(got.get("text") or "")}
+            # G-3b（0.9.0-beta）：`proposal` 与 `_side` **一律透传**，不许压成 {ok,text}。
+            # 压掉就等于书房的候选卡永远上不了屏、gate/review 事件永远丢——而这两样
+            # 正是 0.9.0 书房"出卡 → 点落库"整条链的起点。
+            if isinstance(got, dict) and got.get("t") == "proposal":
+                body, sides = _pt.split_side(got)
+                return {"ok": True, "text": str(body.get("note") or "已出一张候选卡，等作者点「落库」。"),
+                        "proposal": body, "side": sides}
+            body, sides = _pt.split_side(got) if isinstance(got, dict) else (got, [])
+            if body.get("t") == "result" and body.get("error"):
+                return {"ok": False, "text": str(body.get("error")), "side": sides}
+            out = {"ok": True, "text": str(body.get("text") or ""), "side": sides}
             # 2026-11-08（图片识别修复）：handler 附带的采样帧图原样透传，
             # 对话层（_chat_with_tools）认到 images 才能把它装进模型消息。
-            if isinstance(got, dict) and got.get("images"):
-                out["images"] = got["images"]
+            if isinstance(body, dict) and body.get("images"):
+                out["images"] = body["images"]
             return out
 
         @staticmethod
@@ -625,14 +760,28 @@ def _toolset_for(tools_role: str = ""):
 
 
 def partner_tools_contract(tools: list[str]) -> str:
-    """给角色 system 追加的工具契约（只列该角色的子集）。0.9.0 起走 contract_of。"""
+    """给角色 system 追加的工具契约（只列该角色的子集）。0.9.0 起走 contract_of。
+
+    **可选参数在这里标成方括号**（T13）。为什么必须标：
+    schema 只在**原生 function calling** 路径生效；书房有**文本协议回落**路径
+    （后端不支持 tools 时，CLI 后端 claude/codex 就是），模型那时**看不到 schema，只读这段契约**。
+    不标的话它仍以为 `重提炼要点` 必填，照样编个值填进去 —— T12 那个 P1 就只修好了一半。
+
+    为什么在**这里**包而不是改 `contract_of`（T12 判定 + T13 复核）：`contract_of` 还有
+    `study/tools.py:195` 与 `agent_chat.render_contract` 两处调用方，改它的输出形状会波及它们；
+    而本函数全仓只有一个调用方（`ask.py` 的书房三角色分支），是书房专用的。
+    没有 optional 的工具参数名原样传下去 —— 那几行输出**逐字不变**。
+    """
     from .. import partner_tools as _pt
     from ..agent_chat import _ASCII_TO_TOOL as _PT_ASCII
     quad = []
     for n in tools:
         spec = _pt.REGISTRY.get(n)
-        if spec:
-            quad.append((n, spec.params, spec.desc, _PT_ASCII.get(n, n)))
+        if not spec:
+            continue
+        opt = set(spec.optional or ())
+        params = tuple((f"[{p}]" if p in opt else p) for p in (spec.params or ()))
+        quad.append((n, params, spec.desc, _PT_ASCII.get(n, n)))
     return _pt.contract_of(
         quad,
         header="## 你能用的工具（一轮只做一件事，拿到结果再决定下一步）")
@@ -778,7 +927,7 @@ def _complete_with_imgs(backend, system: str, user: str, on_chunk, *,
 
 
 def _chat_with_tools(backend, system, user, emit, ts, *, should_cancel=None, max_rounds=4,
-                     tools_role: str = ""):
+                     tools_role: str = "", author_text: str = ""):
     """带工具的一轮问答：让它自己翻书）。
 
     三步：①后端支持原生 tools就走 function calling；②否则走文本协议；③都没有就退回纯文本。
@@ -786,7 +935,19 @@ def _chat_with_tools(backend, system, user, emit, ts, *, should_cancel=None, max
 
     2026-11-01：`tools_role` 非空（知识顾问/语料分析师）时，工具面来自
     partner_tools 的**该角色专属子集**（由 _ROLE_TOOLS 指定），root 语义=书房（无当前书）。
+
+    `author_text`（0.9.0-beta E，§4.5-1）：作者本轮原话。`user` 是拼好的提示词（含历史），
+    不能拿它当"作者原话"去判「是不是在催卡」——历史里任何一句「落库」都会被算进来。
     """
+    # 本轮上下文：书房通道以前**从不**调 collab.begin_turn ⇒ `current_asker()` 恒空
+    # （「知识顾问才搜得到初稿」那条角色门因此永远不成立）。这里补上，via 必须显式给
+    # `"书房"`：`agent-<角色>.jsonl` 是书房与智库共用的，靠 via 才分得清这一轮谁发起的。
+    try:
+        from .. import action_gate as _ag
+        _ag.begin_turn(role=tools_role or "书房伙伴", via="书房",
+                       author_text=author_text)
+    except Exception:      # noqa: BLE001 - 设不上上下文不该把书房问答拦住
+        pass
     from . import tools as _T
     proto = 'text'
     try:
@@ -893,9 +1054,15 @@ def _chat_with_tools(backend, system, user, emit, ts, *, should_cancel=None, max
                     args = _json_args(raw_args)
                     emit({'t': 'status', 'ts': ts, 'text': _reading_note(name, n_text)})
                     n_text +=1
-                    got = _T.run(name, args)
+                    got = _tool_with_progress(lambda: _T.run(name, args), emit, should_cancel)
                     if should_cancel is not None and should_cancel():
                         return ""
+                    if _card_from(got, emit):
+                        emit({'t': 'status', 'ts': ts,
+                              'text': '已出一张候选卡，等作者在卡上点「落库」。'})
+                        _review_card(got.get('proposal'), emit,
+                                     said=str(asst.get('content') or ''), author_text=author_text)
+                        return str(asst.get('content') or "")
                     if got.get('ok') is False or got.get('error'):
                         emit({'t': 'error', 'ts': ts, 'code': 'tool_failed',
                               'text': str(got.get('text') or got.get('error') or '工具未完成。')})
@@ -1002,9 +1169,15 @@ def _chat_with_tools(backend, system, user, emit, ts, *, should_cancel=None, max
                 return ""
             emit({'t': 'status', 'ts': ts, 'text': _reading_note(name, n_text)})
             n_text +=1
-            got = _T.run(name, args)
+            got = _tool_with_progress(lambda: _T.run(name, args), emit, should_cancel)
             if should_cancel is not None and should_cancel():
                 return ""
+            if _card_from(got, emit):
+                emit({'t': 'status', 'ts': ts,
+                      'text': '已出一张候选卡，等作者在卡上点「落库」。'})
+                _review_card(got.get('proposal'), emit, said=str(say or ''),
+                             author_text=author_text)
+                return str(say or "")
             if got.get('ok') is False or got.get('error'):
                 emit({'t': 'error', 'ts': ts, 'code': 'tool_failed',
                       'text': str(got.get('text') or got.get('error') or '工具未完成。')})
@@ -1157,7 +1330,8 @@ def ask(question: str, emit: Callable[[dict], None], *,
             user_role = _facts + "\n\n" + user_role
         try:
             text = _chat_with_tools(backend, sys_role, user_role, emit, ts,
-                                    should_cancel=should_cancel, tools_role=role)
+                                    should_cancel=should_cancel, tools_role=role,
+                                    author_text=q)
         except Exception as e:      # noqa: BLE001
             from ..backends import LoomBackendError
             code = getattr(e, "code", "") if isinstance(e, LoomBackendError) else ""
@@ -1190,7 +1364,8 @@ def ask(question: str, emit: Callable[[dict], None], *,
     try:
         #2026-10-30：交给带工具的循环——
         #它可以自己「列书册 / 搜书房 / 读一册」多轮翻书，不靠我们预先塞几段。
-        text = _chat_with_tools(backend, system, user, emit, ts, should_cancel=should_cancel)
+        text = _chat_with_tools(backend, system, user, emit, ts, should_cancel=should_cancel,
+                                author_text=q)
     except Exception as e:      # noqa: BLE001
         from ..backends import LoomBackendError
         code = getattr(e, "code", "") if isinstance(e, LoomBackendError) else ""

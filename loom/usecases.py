@@ -95,21 +95,40 @@ def is_busy(root: Path | str) -> bool:
     return False
 
 
-def try_lock(root: Path | str):
-    """非阻塞拿这本书的写锁;拿不到返回 None。
+def try_lock(root: Path | str, *, timeout: float | None = None):
+    """拿这本书的写锁;拿不到返回 None。
 
     **两层**:进程内 threading.Lock(挡同进程并发)+ OS 文件锁(挡别的进程)。
     作者的实际局面是打包版 / CLI / 开发实例可能同时开着同一本书,只有前者时
     两边的写任务会一起往 .原稿/.历史/账本里写,快照互相覆盖。
+
+    `timeout`(秒,0.9.0-beta F 项，2026-11-17)：
+    - **默认 None = 老行为：完全非阻塞**（写章等长活继续用它，忙就立刻 409）；
+    - 给了秒数 ⇒ 在这段时间内**等**锁（最多等到 deadline）：只给「点卡落库」这类毫秒级操作用来吸收
+      前一张卡的尾巴。**等不到仍返回 None**（调用方照旧抛 `ProjectBusyError` → 409 `project_busy`），
+      绝不能把它当"自动重试"用——织章持锁几分钟时，点卡就应该 409。
     """
     with _locks_guard:
         lock = _locks.setdefault(str(Path(root).resolve()), threading.Lock())
-    if not lock.acquire(blocking=False):
+    if timeout is None:
+        got = lock.acquire(blocking=False)
+    else:
+        got = lock.acquire(timeout=max(0.0, float(timeout)))
+    if not got:
         return None
     from .writelock import FileLock
 
     fl = FileLock(lock_path_for(root, "write"))
-    if not fl.acquire():
+    if timeout is None:
+        ok = fl.acquire()
+    else:
+        # OS 文件锁是非阻塞的：用短轮询等到 deadline（最多 3 秒，不会在这里耗住）
+        deadline = time.time() + max(0.0, float(timeout))
+        ok = fl.acquire()
+        while not ok and time.time() < deadline:
+            time.sleep(0.05)
+            ok = fl.acquire()
+    if not ok:
         lock.release()          # 别的进程正拿着:把进程内这把也退回去,别自己攒着
         return None
     return HeldLock(lock, fl)
@@ -160,8 +179,10 @@ def set_book_writing_mode(root: Path | str, mode: str) -> None:
     from .fsutil import atomic_write_text as _aw
     _aw(p, t)
 @contextmanager
-def write_lock(root: Path | str) -> Iterator[None]:
-    lock = acquire_lock(root)
+def write_lock(root: Path | str, *, timeout: float | None = None) -> Iterator[None]:
+    lock = try_lock(root, timeout=timeout)
+    if lock is None:
+        raise ProjectBusyError()
     try:
         yield
     finally:
@@ -886,7 +907,9 @@ def partner_confirm(root: Path | str, pid: str, *, ts: str) -> dict:
     这个窄窗口内」手改同一格,概率极低,不值得为它换更贵的整段内容快照。
     """
     root = Path(root)
-    with write_lock(root):
+    # 0.9.0-beta F：点卡落库只需毫秒级操作，给它 3 秒吸收上一张卡的尾巴；
+    # 等不到仍是 409 project_busy（织章持锁几分钟时点卡就该 409，这是互斥不是 bug）。
+    with write_lock(root, timeout=3.0):
         existing = next((e for e in partner_store.read_events(root)
                           if e.get("t") == "confirm" and e.get("id") == pid), None)
         if existing is not None:
@@ -937,38 +960,35 @@ def partner_confirm(root: Path | str, pid: str, *, ts: str) -> dict:
             # 不在这里误判成 stale——两种失败原因不同,措辞不该混在一起。
             if current is not None and current != before:
                 return {"error": "这一格刚改过,我重新看看再给你提", "stale": True}
-        # T3 结构化事实账本：**落盘新事实/草案之前**比对提案正文。
-        # 从正文抽取实体事实，而不是把落点 slot 冒充实体；只提示不硬拦，任何异常吞掉。
+        # T3 结构化事实账本：**落盘之前**比对事实。
+        # 0.9.0-beta C 项（裁定 ④，2026-11-17）：抽取已经挪到**提案时**（`_handle_tishe` 的「事实」参数），
+        # 所以这里**不再调模型**（那正是"点落库要等一分钟"的元凶之一），只读卡上已抽好的条目。
+        # 旧卡没有这个键 ⇒ 明确写"跳过(旧卡无抽取)"，**不许**当"没冲突"（没比过 ≠ 没冲突）。
         fact_conflicts: list[dict] = []
         fact_hints: list[str] = []
         fact_entries: list[dict] = []
         _ledger = None
-        _fl = None
+        _fact_skip = ""
         try:
             from . import facts_ledger as _fl
             _ledger = _fl
-            _cfg = load_config(root)
-            try:
-                _backend = cheap_backend(_cfg) or get_backend(_cfg)
-            except Exception as _be:
-                _backend = None   # 抽取侧会打一行 stderr 说明未提供后端
-                print(f"[拍板前事实比对] 取抽取后端失败：{type(_be).__name__}: {_be}",
-                      file=sys.stderr, flush=True)
-            fact_entries = []
-            for e in _fl.extract_entries(content, _backend):
-                # extract_entries 的默认状态是草案；拍板语义必须显式升为确认。
-                e = dict(e)
-                e["状态"] = "确认"
-                got = _fl.normalize_entry(e, source=f"拍板落盘/{pid}")
-                if got:
-                    fact_entries.append(got)
-            fact_conflicts = _fl.compare(_fl.load(root), fact_entries)
-            if fact_conflicts:
-                fact_hints = _fl.conflict_lines(fact_conflicts)
+            raw_facts = proposal.get("事实")
+            if raw_facts is None:
+                _fact_skip = "跳过(旧卡无抽取)"
+            else:
+                for e in (raw_facts or []):
+                    got = _fl.normalize_entry(dict(e), source=f"拍板落盘/{pid}")
+                    if got:
+                        fact_entries.append(got)
+                if fact_entries:
+                    fact_conflicts = _fl.compare(_fl.load(root), fact_entries)
+                    if fact_conflicts:
+                        fact_hints = _fl.conflict_lines(fact_conflicts)
         except Exception as _e:
             # 比对失败不阻断落盘，但要留痕：静默会让「没冲突」与「没比过」分不开
             print(f"[拍板前事实比对] 本次跳过：{type(_e).__name__}: {_e}", file=sys.stderr, flush=True)
             fact_entries = []
+            _fact_skip = f"跳过(比对异常 {type(_e).__name__})"
         try:
             # 2026-10-23:地基里没有的新项(设定集内新小节 / 50-自定义 新文件)走另一条落盘链,
             # 它只追加/新建、永不覆盖已有正文。proposal 里的 "new" 就是提设定当时算好的计划。
@@ -981,6 +1001,8 @@ def partner_confirm(root: Path | str, pid: str, *, ts: str) -> dict:
         event = {"t": "confirm", "id": pid, "ts": ts, "landed": landed}
         if proposal.get("new"):
             event["new"] = True
+        if _fact_skip:
+            event["事实比对"] = _fact_skip
         if fact_conflicts:
             event["事实冲突"] = fact_conflicts
             event["事实冲突提示"] = fact_hints

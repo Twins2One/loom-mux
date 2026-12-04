@@ -397,8 +397,11 @@ function formatApiError(data, status) {
   return `请求失败 (${status})`;
 }
 
-async function jreq(method, url, body) {
-  _slowBegin(url);
+async function jreq(method, url, body, opts) {
+  // opts.noSlow:这次请求的进度由调用方自己上屏(落库走内联「工具调用」行),
+  // 不要再叠一条底部「XXX 正在思考…」——两条一起闪,作者不知道哪个是真的。
+  const skipSlow = !!(opts && opts.noSlow);
+  if (!skipSlow) _slowBegin(url);
   const opt = { method, headers: { "Content-Type": "application/json" } };
   if (body) opt.body = JSON.stringify(body);
   // 没有超时的话,后端一旦挂住,这个 await 永远不回来:面板的「正在花钱」护栏再也不会复位,
@@ -411,7 +414,7 @@ async function jreq(method, url, body) {
     r = await fetch(url, opt);
   } catch (err) {
     clearTimeout(_timer);
-    _slowEnd();
+    if (!skipSlow) _slowEnd();
     if (err && err.name === "AbortError") throw new Error("等太久没有回应(超过 15 分钟),已放弃这次请求。");
     throw err;
   }
@@ -422,10 +425,10 @@ async function jreq(method, url, body) {
     e.code = data.code;   // code 原样带上,调用方可细分处理
     e.status = r.status;  // 409 分两种:busy(任务在跑)/ needs_merge(磁盘被改过)
     e.body = data;
-    _slowEnd();
+    if (!skipSlow) _slowEnd();
     throw e;
   }
-  _slowEnd();
+  if (!skipSlow) _slowEnd();
   return data;
 }
 let _toastTimer = 0;
@@ -2549,8 +2552,8 @@ function paintNavCenterChrome() {
     if (subEl) {
       const n = (_panel.roles || []).length;
       subEl.textContent = _panel.busy
-        ? `正在讨论 · 并发上限 ${_panel.cap}`
-        : (n ? `参会 ${n} 人 · 并发上限 ${_panel.cap} · 点 × 可以把人去掉`
+        ? "正在讨论"
+        : (n ? `参会 ${n} 人 · 点 × 可以把人去掉`
              : "说一句想改什么,领航员会挑几位同事一起看");
     }
     const strip = $("nav-center-strip");
@@ -3187,7 +3190,7 @@ async function openSlotPickerForRetarget(ev, opts) {
 }
 
 async function loadAgentCenter(role, lockedSlot) {
-  _agentCenter = { role, lockedSlot: lockedSlot || "", events: [], busy: false, loadError: "", _delta: "" };
+  _agentCenter = { role, lockedSlot: lockedSlot || "", events: [], busy: false, loadError: "", _delta: "", _reasoning: "" };
   paintJourney();
   try {
     const d = await jreq("GET", `/api/agent/chat/history?root=${encodeURIComponent(DATA.root)}`
@@ -3262,7 +3265,14 @@ async function agentCenterSay(text, opts) {
         if (ev.t === "assistant_delta") {
           ac._delta = (ac._delta || "") + (ev.text || "");
           paintJourney();
+        } else if (ev.t === "reasoning_delta") {
+          // v2 思考层（智库侧，与领航员同构）：思考流逐块累积，纯 UI 灰字，不进 events。
+          // **不清 `_delta`**——它只是思考，不该把正在预览的正文顺手抹掉。
+          ac._reasoning = (ac._reasoning || "") + (ev.text || "");
+          paintJourney();
         } else {
+          if (ev.t === "assistant" && ac._reasoning) ev._reasoning = ac._reasoning;
+          ac._reasoning = "";   // 权威事件到了：思考已产出动作/回复，清掉预览
           ac._delta = "";
           ac.events.push(ev);
           paintJourney();
@@ -3274,6 +3284,7 @@ async function agentCenterSay(text, opts) {
   } finally {
     ac.busy = false;
     ac._delta = "";
+    ac._reasoning = "";   // 轮结束（reader done）：思考预览也清掉
     settleAgentChainReminder(ac);
     paintJourney();
     refreshAgentLamps();      // 一轮结束:指示灯跟着刷新
@@ -3321,7 +3332,12 @@ function paintAgentChatCenter() {
     rendered.forEach((el) => scroll.appendChild(el));
   }
 
-  if (ac._delta) scroll.appendChild(pcBubble("assistant", ac._delta, true, role));
+  if (ac._reasoning) {
+    // v2 思考层（智库侧，与领航员同一套观感）：没出正文=思考中（展开、实时流）；
+    // 已出正文=思考收折「已思考 ▸」+ 正文流。
+    scroll.appendChild(pcReasoning(ac._reasoning, !ac._delta));
+    if (ac._delta) scroll.appendChild(pcBubble("assistant", ac._delta, true, role));
+  } else if (ac._delta) scroll.appendChild(pcBubble("assistant", ac._delta, true, role));
   else if (ac.busy) {
     // 最后一条是 tool（还没有配对的 result）= 正在查资料，别只显示通用的「在想…」
     const evs = ac.events || [];
@@ -3688,6 +3704,61 @@ function pnDivider(main, sub) {
   return d;
 }
 
+// 2026-11-17 §4.5-5：gate（商讨门槛）画灰字行；review（自检）挂到候选卡上。
+// 字段白名单：gate=kind/mode/round/need/advised/skipped_by_author/text/at；
+// review=id/verdict/why/model/reasoning_chars/truncated/mode/at。别加 reasoning 之类。
+function gateNode(ev) {
+  if (!ev) return null;
+  const t = (typeof ev.text === "string" && ev.text.trim()) ? ev.text.trim() : "";
+  if (t) return pnDivider(t);
+  const ratio = (ev.round != null && ev.need != null) ? `第 ${ev.round}/${ev.need} 轮` : "";
+  const head = ratio ? `商讨门槛：${ratio}` : "商讨门槛";
+  if (ev.kind === "skipped") return pnDivider(head + "，你选择照提，已放行");
+  return pnDivider(head + (ev.advised ? "，已劝告一次" : ""));
+}
+
+// review 只画 mismatch / failed；clean 不画。卡还没出现时先缓存，等卡渲染出来再补挂。
+const _reviewCache = new Map();   // proposal id -> [review 事件]
+function reviewNode(ev) {
+  if (!ev) return null;
+  const verdict = String(ev.verdict || "");
+  if (verdict !== "mismatch" && verdict !== "failed") return null;
+  const why = String(ev.why || "").trim().slice(0, 200);
+  const d = document.createElement("div");
+  d.className = "pc-review " + (verdict === "mismatch" ? "pc-review-bad" : "pc-review-warn");
+  d.textContent = verdict === "mismatch"
+    ? ("自检：呈现卡与思路不一致" + (why ? "——" + why : ""))
+    : ("自检没跑成" + (why ? "：" + why : ""));
+  return d;
+}
+function attachReviews(cards, events) {
+  if (!cards || !events) return;
+  const byId = new Map();
+  for (const el of cards) {
+    const id = el && el.dataset ? el.dataset.proposalId : "";
+    if (id) byId.set(String(id), el);
+  }
+  for (const ev of events) {
+    if (!ev || ev.t !== "review") continue;
+    const id = String(ev.id == null ? "" : ev.id);
+    if (!id) continue;
+    const node = reviewNode(ev);
+    if (!node) continue;
+    const card = byId.get(id);
+    if (card) { card.appendChild(node); continue; }
+    if (!_reviewCache.has(id)) _reviewCache.set(id, []);
+    _reviewCache.get(id).push(ev);
+    if (_reviewCache.size > 500) _reviewCache.delete(_reviewCache.keys().next().value);
+  }
+  // 补挂：卡后来才渲染出来的（重开对话按流回放时也会走到）
+  for (const [id, list] of _reviewCache) {
+    const card = byId.get(id);
+    if (!card) continue;
+    for (const ev of list) { const n = reviewNode(ev); if (n) card.appendChild(n); }
+    _reviewCache.delete(id);
+  }
+}
+
 function pnThinking(role) { return roleThinking(role); }
 
 function pnSys(text) {
@@ -3732,10 +3803,14 @@ function paintPanelCenter() {
       case "user": scroll.appendChild(pcBubble("user", ev.text)); break;
       case "assistant": scroll.appendChild(pnBubble(ev.role || "?", ev.text, false)); break;
       case "proposal": scroll.appendChild(pcProposal(ev, panelChatOpts())); break;
+      case "gate": scroll.appendChild(gateNode(ev)); break;
+      case "review": break;   // 自检结果挂卡，见下方 attachReviews
       case "result": scroll.appendChild(pcResult(ev)); break;
       case "tool": {
+        // 合成事件(落库这类非模型工具但在写盘的动作)也走这条,文案跟中心对话一致
         const verb = partnerToolVerb(ev.name, ev.params);
-        scroll.appendChild(pnSys(`${ev.role || ""} · ${verb.done}`));
+        const label = ev._pending ? verb.active : (ev.text || verb.done);
+        scroll.appendChild(pnSys(`${ev.role || ""} · ${label}`));
         break;
       }
       case "error": scroll.appendChild(pcError(ev)); break;
@@ -3753,6 +3828,8 @@ function paintPanelCenter() {
       default: break;   // panel_state 画在横条上,不占时间线
     }
   });
+  // §4.5-5：议事事件里的 review 同样按 data-proposal-id 挂到对应候选卡上
+  attachReviews(Array.from(scroll.querySelectorAll(".pc-proposal")), events);
 
   // 正在吐字的:每个角色一条,单独淡显(别跟已完成的混在一起)
   Object.keys(p.buf || {}).forEach((r) => {
@@ -3893,6 +3970,16 @@ function renderPartnerEvents(events, opts) {
     if (panelId && panelId !== lastPanel) out.push(pnDivider(`议事例会 · ${panelTs(panelId)}`));
     lastPanel = panelId;
     if (ev && ev.t === "tool") {
+      // 合成事件(落库等非模型工具、但同样在写盘的动作):调用方塞进 events,
+      // 这样它跟工具调用长一个样(旋转 + 正在落库…/已落库),重画之后也不会丢。
+      if (ev._pending) { out.push(pcToolActive(ev)); continue; }
+      if (ev._done) {
+        const row = document.createElement("div");
+        row.className = "pc-tool-done" + (ev._err ? " err" : "");
+        row.textContent = ev.text || partnerToolVerb(ev.name, ev.params).done;
+        out.push(row);
+        continue;
+      }
       const next = events[i + 1];
       if (next && next.t === "result") {
         out.push(pcToolResult(ev, next));
@@ -3912,6 +3999,7 @@ function renderPartnerEvents(events, opts) {
     const el = renderPartnerEvent(ev, opts);
     if (el) out.push(el);
   }
+  attachReviews(out, events);   // §4.5-5：后到的 review 按 data-proposal-id 挂卡
   return out;
 }
 
@@ -3937,6 +4025,8 @@ function renderPartnerEvent(ev, opts) {
     // 必须画出来 —— 否则作者会以为它自己突然开口了。
     case "resume": return pnDivider(ev.text || "已落库,接着上一轮往下走");
     case "proposal": return pcProposal(ev, opts);
+    case "gate": return gateNode(ev);
+    case "review": return null;   // 自检结果按 id 挂到候选卡上，见 renderPartnerEvents/attachReviews
     case "error": return pcError(ev);
     // 夜间补缺最终班(§2e):1:1 任务行上屏——后端事件(task_prepared/plan_updated/
     // task_status)在伙伴对话区渲染轻量一行,复用 _taskEvent 的 revision 校验(§9)。
@@ -4026,6 +4116,9 @@ function pcResult(ev) {
 function partnerToolVerb(name, params) {
   const base = (params && params.路径) ? String(params.路径).split("/").pop() : "";
   switch (name) {
+    // 落库不是模型调的工具,但它是同一种「在写盘、要等」的动作(2026-11-16 需求确认:
+    // 落盘提示要跟工具调用长一个样),所以也在这里拿三态文案。
+    case "落库": return { active: "正在落库…", done: "已落库", err: "落库没成功" };
     case "看地基": return { active: "正在看地基…", done: "看了地基", err: "查地基没成功" };
     case "读文件": return { active: `正在读${base}…`, done: `读了${base}`, err: `读${base}没成功` };
     case "提设定": return { active: "正在拟一条设定…", done: "拟了一条设定", err: "拟设定没成功" };
@@ -4086,10 +4179,16 @@ function pcProposal(ev, opts) {
   const o = opts || {};
   const card = document.createElement("div");
   card.className = "pc-proposal";
+  if (ev.id != null) card.dataset.proposalId = String(ev.id);   // §4.5-5 review 按 id 挂卡
   const badge = document.createElement("span");
   badge.className = "pc-proposal-badge";
   badge.textContent = "候选";
   card.appendChild(badge);
+
+  // 2026-11-17 §6.2：右上角标出提交人（角标仍在左上，头像只回答「谁提的」，不是替代）。
+  // 议事事件恒带 ev.role（roundtable.py role_emit）；partner 单聊无 role → 回落「领航员」。
+  const who = ev.role || o.role || "领航员";
+  card.appendChild(agentAvatar(who, "pc-proposal-ava", "pc-proposal-ava-fb"));
 
   const slotLine = document.createElement("div");
   slotLine.className = "pc-proposal-slot";
@@ -4308,6 +4407,15 @@ function paintAgentChainReminder(scroll, owner) {
   note.textContent = "这轮确认的内容已落定，记得找" + [...reminder.roles].join("、") + "检查设定与大纲的一致性。";
   scroll.appendChild(note);
 }
+// 按当前会话归属重画对话区。落库这种「不是模型调用、但同样在写盘要等」的动作
+// 也要即时上屏,所以给它一个统一的即时重画入口(重画失败不影响请求本身)。
+function _repaintOwningChat() {
+  try {
+    if (_panel) { paintPanelCenter(); return; }
+    if (_agentCenter && _agentCenter.role) { paintAgentChatCenter(); return; }
+    if (PARTNER) paintPartnerChat();
+  } catch (_) { /* 重画失败不影响请求本身 */ }
+}
 async function partnerConfirm(id, btnEl, opts) {
   const noAdvance = !!(opts && opts.noAdvance);   // 作者智库对话里确认：只落库，不替书房伙伴接一轮
   const root = DATA && DATA.root;
@@ -4315,14 +4423,31 @@ async function partnerConfirm(id, btnEl, opts) {
   const owner = _panel || (noAdvance ? _agentCenter : PARTNER);
   const proposal = ((owner && owner.events) || []).find((ev) => ev.t === "proposal" && ev.id === id);
   if (btnEl) btnEl.disabled = true;
+  // 落盘进度按「工具调用」的样式直接进对话流(2026-11-16 需求确认):
+  // 原来只有底部一条「XXX 正在思考…」,动作名还是从 URL 里抠的(落盘时显示成 confirm),
+  // 也看不出在落哪一格;这里改用和工具行同一套骨架(旋转 + 正在落库…),落在卡下方。
+  const liveEv = { t: "tool", name: "落库",
+                   params: { 落点: (proposal && proposal.slot) || "" }, _pending: true };
+  const hasLive = !!(owner && Array.isArray(owner.events));
+  if (hasLive) { owner.events.push(liveEv); _repaintOwningChat(); }
+  const finishLive = (text, isErr) => {
+    liveEv._pending = false;
+    liveEv._done = true;
+    if (isErr) liveEv._err = true;
+    liveEv.text = text;
+    if (hasLive) _repaintOwningChat();
+  };
   try {
-    const out = await jreq("POST", "/api/partner/confirm", { root, id });
+    // noSlow:这条的进度已经在对话流里了,别再叠一条底部条
+    const out = await jreq("POST", "/api/partner/confirm", { root, id }, { noSlow: true });
     if (!DATA || DATA.root !== root) return;   // 已换书:迟到的响应绝不上屏
     if (out && out.error) {
+      finishLive(`落库没成功：${out.error}`, true);
       toast(out.error, true);   // 过期/这一格刚改过(快照失配)/落点冲突——不崩,提案仍可重试或重新问
       if (btnEl) btnEl.disabled = false;
       return;
     }
+    finishLive(`✓ 已落库 → ${out.landed}`);
     if (!PARTNER) PARTNER = { events: [] };
     PARTNER.events.push({ t: "confirm", id, landed: out.landed });
     if (out.state) JOURNEY = out.state;
@@ -4361,6 +4486,7 @@ async function partnerConfirm(id, btnEl, opts) {
     }, 150);
   } catch (e) {
     if (!DATA || DATA.root !== root) return;
+    finishLive(`落库没成功：${e.message}`, true);
     toast(e.message, true);
     if (btnEl) btnEl.disabled = false;
   }

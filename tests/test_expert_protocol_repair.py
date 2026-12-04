@@ -25,7 +25,7 @@ def run(project, backend):
     return events
 
 
-def test_flexible_fenced_stream_and_body_reach_real_proposal(project):
+def test_flexible_fenced_stream_and_body_reach_real_proposal(project, quiet_mode):
     backend = Backend(['说明\n```loom\nTOOL: 提设定\n落点:外置大脑/设定集/00-立项.md#分区\n内容:玄幻\n多行补充证据\n```'])
     events = run(project, backend)
     proposals = [event for event in events if event.get('t') == 'proposal']
@@ -49,7 +49,7 @@ def test_unknown_tools_stop_after_bounded_format_retry(project):
     assert '不存在' not in shown and '内容:demo' not in shown
 
 
-def test_bad_format_can_recover_to_proposal(project):
+def test_bad_format_can_recover_to_proposal(project, quiet_mode):
     backend = Backend(['调用:不存在\n内容:demo', '用:提设定\n落点:外置大脑/设定集/00-立项.md#分区\n内容:玄幻'])
     events = run(project, backend)
     assert any(event.get('code') == 'tool_format_retry' for event in events)

@@ -19,6 +19,7 @@ window.StudyCore = (() => {
     videoReady: "/api/study/video/ready",
     videoFetch: "/api/study/video/fetch",
     chapterOutline: "/api/chapters/outline",
+    version: "/api/version",               /* 2026-11-23（U1）:书房页也要显示版本号 */
   };
   const TIMEOUT = { probe: 800, file: 5000, answerIdle: 120000, videoIdle: 600000 };
 
@@ -403,24 +404,27 @@ window.StudyCore = (() => {
   }
 
   // Request-local automatic retrieval feedback; no task identity or cross-turn cache.
+  // 2026-11-17 作者定：这条**本来就是工具调用的结果**，就该长成工具调用的样子——
+  // 不再占一个带头像的对话气泡，改用工具行（style.css 的 .pc-tool-done，跟「用了读文件 → …」同款）。
+  // 文案照后端 notice 原样，不改口径：降级时必须说清"只覆盖字面或实体命中、零命中不代表事实不存在"。
   function memoryFeedback(ev) {
     if (!ev || ev.t !== "memory_retrieval" || ev.origin !== "automatic"
         || !["hybrid", "keyword", "unavailable", "empty_query"].includes(ev.mode)) return null;
     if (ev.mode === "empty_query") return null;
-    const row = makeNode("div", "pc-row pc-memory-feedback");
+    const row = makeNode("div", "pc-tool-done pc-memory-feedback");
     row.dataset.origin = "automatic";
     row.dataset.mode = ev.mode;
-    row.appendChild(makeNode("div", "pc-avatar", "检"));
-    const body = makeNode("div", "pc-bubble");
-    body.appendChild(makeNode("strong", "", "自动记忆检索"));
     const count = Number.isInteger(ev.count) && ev.count >= 0 ? ev.count : null;
-    const text = ev.mode === "hybrid"
-      ? (count === null ? "已完成记忆检索。" : `已完成记忆检索，找到 ${count} 条相关记忆。`)
+    const verb = ev.mode === "keyword" ? "检索记忆（关键词兜底）" : "检索记忆";
+    const result = ev.mode === "hybrid"
+      ? (count === null ? "跑了，没数到条数" : (count === 0 ? "没找到相关的" : `找到 ${count} 条`))
       : String(ev.notice || (ev.mode === "keyword"
         ? "向量记忆不可用，已关键词兜底，请检查设置。"
         : "记忆检索暂不可用，关键词兜底也未完成，请检查设置。"));
-    body.appendChild(makeNode("div", "", text));
-    row.appendChild(body);
+    row.textContent = ev.mode === "unavailable"
+      ? `检索记忆没成功 → ${result}`
+      : `${verb} → ${result}`;
+    if (ev.mode === "unavailable") row.classList.add("err");
     return row;
   }
 
@@ -919,8 +923,42 @@ window.StudyCore = (() => {
     li.appendChild(x);
     return li;
   }
+  /* G-1（2026-11-17）：视频/教材流水线的固定五段进度指示。
+     后端只给 stage（五选一）+ text，没有百分比；这里只高亮当前段 + 显示一行小字。
+     失败时把已收的 status 行展开（折叠态只显示最后一行）。 */
+  const STAGES = ["缓存视频", "转写字幕", "抽帧与OCR", "撰写初稿", "转写教材"];
+  function stageProgress(container) {
+    const wrap = makeNode("div", "agent-stages");
+    wrap.setAttribute("aria-label", "处理进度");
+    const bar = makeNode("div", "agent-stages-bar");
+    const dots = STAGES.map((s) => { const d = makeNode("span", "agent-stage", s); bar.appendChild(d); return d; });
+    const line = makeNode("div", "agent-stage-line");
+    wrap.append(bar, line);
+    if (container) container.appendChild(wrap);
+    const lines = [];
+    return {
+      wrap,
+      set(stage, text) {
+        if (stage) {
+          const idx = STAGES.indexOf(stage);
+          dots.forEach((d, i) => {
+            d.classList.toggle("on", i === idx);
+            d.classList.toggle("done", idx >= 0 && i < idx);
+          });
+        }
+        if (text) lines.push(String(text));
+        if (lines.length) line.textContent = lines[lines.length - 1];
+      },
+      fail() {
+        wrap.classList.add("err");
+        line.replaceChildren();
+        for (const t of lines) line.appendChild(makeNode("div", "agent-stage-line-item", t));
+      },
+    };
+  }
+
  return {
-    API, TIMEOUT, makeNode, safeFetch, metaBlock, toast, heading, confirmAction, autoSizeInput, readVolume, invalidateVolumes, mdToHtml, memoryFeedback, sameRoot, memoryPanel,
+    API, TIMEOUT, makeNode, safeFetch, metaBlock, toast, heading, confirmAction, autoSizeInput, readVolume, invalidateVolumes, mdToHtml, memoryFeedback, sameRoot, memoryPanel, stageProgress,
  icon, hydrateIcons, initTheme, toggleTheme, currentTheme, buildBookCard, pollStudyGuides, showGuideCardOnce,
     setDefaultReturn, resolveSubjectReturn, restoreTopbar,   /* 2026-11-04 BUG① 返回联动 + 2026-11-05 顶栏恢复 */
     setRole(value) { role = value; },

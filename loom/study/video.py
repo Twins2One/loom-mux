@@ -154,7 +154,30 @@ def _env() -> dict:
     #2026-10-31：作者的 B站凭据跟着传下去（每人在设置里自己初始化）。
     if os.environ.get("BILI_SESSDATA"):
         env["BILI_SESSDATA"] = os.environ["BILI_SESSDATA"]
+    #2026-11-17（作者报告「知识顾问取回来的稿子全是乱码」）：子进程写 stdout 用的是
+    #**系统代码页**（中文 Windows 是 cp936），而 Loom 照 UTF-8 硬解 → 中文全打成 U+FFFD，
+    #并且 errors="replace" 把字符永久吞掉。缓存里的转写文件本身是好的 UTF-8，所以
+    #「文件对、传给模型的文本错」。这里先把子进程钉成 UTF-8，下面再补一道兜底解码。
+    env["PYTHONIOENCODING"] = "utf-8"
     return env
+
+
+def _decode_out(raw) -> str:
+    """子进程输出的解码：先按 UTF-8 严格解，解不出再按中文控制台代码页解。
+
+    口径：不许用 `errors="replace"` 当兜底——那等于把读不懂的字符扔掉，作者看到的
+    转写就"缺字"。测试里 runner 给的是 str，原样返回。
+    """
+    if isinstance(raw, str):
+        return raw
+    if not raw:
+        return ""
+    for enc in ("utf-8", "cp936", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", "replace")
 
 
 def _last_json(text: str) -> dict | None:
@@ -211,12 +234,89 @@ def _cached_media(target: str) -> str:
     return ""
 
 
+class _RunResult:
+    """`subprocess.run` 的最小同形替身：`_rescue_via_text` 与 `fetch_text` 只读这三样。"""
+
+    __slots__ = ("returncode", "stdout", "stderr")
+
+    def __init__(self, returncode: int, stdout: str, stderr: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _run_streaming(cmd: list, *, timeout, env, runner) -> "_RunResult":
+    """跑子进程并**边跑边把日志行转给进度 sink**（0.9.0-beta T16）。
+
+    为什么必须换掉 `capture_output=True`：它把 stdout **攒完才给**，所以无字幕长视频
+    真正干活的那十几分钟里一条进度都没有 —— 前端看门狗 `videoIdle=600s` 会在第 ~615 秒
+    把它掐掉，而它其实还在正常转写。bv.py 自己打的那几行（「本地转写中 / 音轨解码完成 /
+    转写完成」）本来就命中 `_STAGE_RULES` 的「转写字幕」档，转出去界面就能续命。
+
+    两个刻意的做法：
+    1. **stderr 并进 stdout**（`stderr=STDOUT`）。bv.py 的 `log()` 走的是 stderr；只读一路
+       而另一路管子没人读，缓冲区写满就会死锁。合并后按行转发，两路都不会堵。
+    2. **`runner` 不是 `subprocess.run` 时走老路**。测试替身只实现 `run(cmd, **kw)`
+       的语义（返回一个带 stdout/returncode 的对象），硬套 Popen 会破它们的契约；
+       它们也不需要"实时"这件事。
+    """
+    if runner is not subprocess.run:
+        r = runner(cmd, capture_output=True, timeout=timeout, env=env)
+        for line in _decode_out(getattr(r, "stdout", "")).splitlines():
+            _forward_line(line)      # 替身是瞬时的：转发等同于"跑完再补一遍"
+        return _RunResult(getattr(r, "returncode", 0),
+                          _decode_out(getattr(r, "stdout", "")),
+                          _decode_out(getattr(r, "stderr", "")))
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=env)
+    collected: list[str] = []
+
+    def _pump() -> None:
+        # **按字节读行、逐行走 `_decode_out`**：不许在这里写死 `encoding="utf-8"`。
+        # bv.py 在中文 Windows 上可能按 cp936 写 stdout（`_env()` 会把它钉成 utf-8，
+        # 但那是环境变量，不保证每个子进程都听话）；写死 utf-8 会把中文打成 U+FFFD
+        # 并且用 errors="replace" 永久吞掉字符——那正是 2026-11-17 作者报的「稿子全乱码」。
+        # `_decode_out` 里 utf-8 → cp936 → gb18030 的兜底必须继续生效。
+        try:
+            for raw in proc.stdout:                   # type: ignore[union-attr]
+                line = _decode_out(raw)
+                collected.append(line)
+                _forward_line(line)
+        except Exception:      # noqa: BLE001 - 读管道失败不该让取稿整个崩
+            pass
+
+    t = threading.Thread(target=_pump, name="loom-bv-stream", daemon=True)
+    t.start()
+    try:
+        rc = proc.wait(timeout=max(1, int(timeout or 0)))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:      # noqa: BLE001
+            pass
+        t.join(timeout=2)
+        raise
+    finally:
+        try:
+            if proc.stdout:
+                proc.stdout.close()
+        except Exception:      # noqa: BLE001
+            pass
+    t.join(timeout=5)
+    return _RunResult(rc, "".join(collected), "")
+
+
 def _rescue_via_text(bvpy: str, python: str, target: str, *, start, end, runner, timeout: int) -> dict | None:
     """字幕取不到时，补一次 bv.py text（子进程）——它会下载音轨并转写，写进缓存。
 
     2026-11-01 作者的真实视频踩到的：无字幕视频在 subtitle-only 模式下不下载音轨，
     _with_asr 找不到缓存媒体 → 证据永远为空。这里用 bv.py 的完整 text 模式救一次
     （它的转写跑在自己的 venv python 里，依赖齐全）。救不成返回 None（原错误照返）。
+
+    2026-11-23（T16）：这一趟在真机上是 800 多秒的静默（`capture_output` 攒完才给）。
+    改走 `_run_streaming`，边跑边把 bv.py 的日志行转给进度 sink，界面才不会以为它死了。
     """
     if not python:
         return None
@@ -228,14 +328,13 @@ def _rescue_via_text(bvpy: str, python: str, target: str, *, start, end, runner,
             argv += ["--end", str(end)]
     cmd = [python, bvpy] + argv
     try:
-        r = runner(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=timeout, env=_env())
+        r = _run_streaming(cmd, timeout=timeout, env=_env(), runner=runner)
     except Exception:
         # 2026-11-11：原先这里（以及下面）有一段「夜间调试」把异常与退出码写到
         # 开发机上某个**写死的绝对路径**（含用户名）——属隐私暴露，已整体移除。
         # 诊断信息改用调用方的返回值/日志（本函数不承担写调试文件的职责）。
         return None
-    out = r.stdout or ""
+    out = _decode_out(r.stdout)
     # bv.py text 的 stdout 就是「日志行 + 带 [起-止 s asr] 前缀的转写正文」。
     # 提取 asr 正文段（[数字-数字s asr] 开头的行，拼接到下一个非 asr 段）。
     lines = out.split("\n")
@@ -262,7 +361,12 @@ def _rescue_via_text(bvpy: str, python: str, target: str, *, start, end, runner,
 
 
 def _with_asr(result: dict, target: str, *, start, end, runner) -> dict:
-    """取稿失败/没字时，用**自带转写**救一次。救不成把原错误原样返回（不掩盖）。"""
+    """取稿失败/没字时，用**自带转写**救一次。救不成把原错误原样返回（不掩盖）。
+
+    2026-11-23（T16）：`asr.transcribe` 本来就有 `progress=` 回调，但这里没接 ——
+    无字幕视频走这一趟时，真干活的十几分钟同样是静默的。接上 `_forward_line`，
+    它回调的「正在读音频…」「正在转写…（N 分钟音频）」都能转成 status 续命（零额外成本）。
+    """
     from . import asr
 
     if result.get("ok") and (result.get("证据") or {}).get("text"):
@@ -272,7 +376,7 @@ def _with_asr(result: dict, target: str, *, start, end, runner) -> dict:
     media = _cached_media(target)
     if not media:
         return result
-    got = asr.transcribe(media, runner=runner)
+    got = asr.transcribe(media, runner=runner, progress=_forward_line)
     if not got.get("ok"):
         return result
     segs = got["段"]
@@ -301,6 +405,56 @@ def _with_asr(result: dict, target: str, *, start, end, runner) -> dict:
 
 _BV_MOD = None
 _BV_LOCK = threading.Lock()
+
+# ── 取稿进度（0.9.0-beta G-1 / 2026-11-17）──────────────────────────────
+# 取稿是"几分钟没有正文、只有阶段行"的活；宿主界面靠 status 事件续命（看门狗）+ 显示走到哪一段。
+# 挂点：bv.py 的 log() 回调（同进程主路径），逐行转给本模块的 sink，再由调用方（书房 ask）转成 status 事件。
+# 不装 sink = 行为与以前逐字一致（行仍然进 stderr）。
+_progress_sink = None
+
+# 阶段名只用这五个（与前端 core.js 的 STAGES 一一对应，多一个都会让界面落空）。
+STAGE_VIDEO = "缓存视频"
+STAGE_TRANS = "转写字幕"
+STAGE_FRAMES = "抽帧与OCR"
+STAGE_DRAFT = "撰写初稿"
+STAGE_TEXTBOOK = "转写教材"
+STAGES = (STAGE_VIDEO, STAGE_TRANS, STAGE_FRAMES, STAGE_DRAFT, STAGE_TEXTBOOK)
+
+# 行 → 阶段。**先具体后笼统**：命中「关键帧/语义单元/OCR」是第二趟；命中「转写/ASR」是第一趟；
+# 「命中缓存」单独放最后（`转写：命中缓存` 也含"转写"，按上下文归到转写更贴界面）。
+_STAGE_RULES = (
+    (STAGE_FRAMES, ("关键帧", "语义单元", "抽帧", "帧网格", "OCR", "画面识别")),
+    (STAGE_TRANS, ("本地转写", "音轨解码完成", "转写完成", "转写", "ASR", "asr")),
+    (STAGE_VIDEO, ("命中缓存", "字幕获取失败", "音轨不可用", "下载", "缓存视频", "缓存")),
+)
+
+
+def stage_of(line: str) -> str:
+    """一行 bv.py 日志 → 五段之一；认不出返回空串（**空串 = 前端保持上一段**，不硬塞）。"""
+    s = str(line or "")
+    for stage, needles in _STAGE_RULES:
+        if any(n in s for n in needles):
+            return stage
+    return ""
+
+
+def set_progress_sink(fn):
+    """挂/摘取稿进度回调。返回旧值，调用方用完复原（工具执行完就摘，别让它串到别的活上）。"""
+    global _progress_sink
+    old = _progress_sink
+    _progress_sink = fn
+    return old
+
+
+def _forward_line(line: str) -> None:
+    """bv.py 的 log() 回调入口：转给当前 sink；没人听就静默丢（不写盘、不影响主流程）。"""
+    sink = _progress_sink
+    if sink is None:
+        return
+    try:
+        sink(str(line))
+    except Exception:          # noqa: BLE001 - 进度通道坏了不许影响取稿
+        pass
 
 
 def _load_bv(bvpy: str):
@@ -333,6 +487,13 @@ def _bv_inproc(bvpy: str, argv: list, timeout: int):
 
     超时：同进程里做不到强制中断，只能在跑完后看耗时。仍然值得，
     因为它比"机器上没有 python就取不了稿"强得多。
+
+    2026-11-23（T18）：**必须改模块属性 `mod.CACHE`，不是设环境变量**。
+    `bv.py` 的 `CACHE = Path(os.environ.get("BILI_VISION_CACHE") or Path.home()/".loom"/…)`
+    是**模块级常量、import 时求值**，而 `_load_bv` 把模块缓存进 `_BV_MOD` + `sys.modules`
+    （全局唯一对象）⇒ 模块已经加载了，之后再设环境变量对它**完全无效**。
+    实测：设了 `BILI_VISION_CACHE` 后 `mod.CACHE` 仍是真实 `~/.loom`，
+    于是隔离实例跑取稿会把缓存写进作者真实目录（这正是 02:11 那次隔离被破口的原因）。
     """
     mod = _load_bv(bvpy)
     if mod is None:
@@ -342,9 +503,13 @@ def _bv_inproc(bvpy: str, argv: list, timeout: int):
 
     buf = _io.StringIO()
     old_out, old_err, old_argv = _sys.stdout, _sys.stderr, _sys.argv
+    old_sink = getattr(mod, "set_log_sink", lambda _f: None)(_forward_line) if hasattr(mod, "set_log_sink") else None
     #2026-10-31：bv.py 从 os.environ 读 BILI_SESSDATA（第631行），同进程里必须临时设上
     old_sess = os.environ.get("BILI_SESSDATA")
     sess = os.environ.get("BILI_SESSDATA") or ""
+    # T18：把模块级的缓存落点钉到**本进程认的那个目录**（与 `cache_dir()` 同源），
+    # finally 复原——别让它留成别人的目录，下次调用会是另一个 home。
+    old_cache = getattr(mod, "CACHE", None)
     t0 = time.time()
     try:
         _sys.stdout = buf
@@ -352,6 +517,7 @@ def _bv_inproc(bvpy: str, argv: list, timeout: int):
         _sys.argv = ["bv.py"] + list(argv)
         if sess:
             os.environ["BILI_SESSDATA"] = sess
+        mod.CACHE = Path(cache_dir())
         mod.main()
     except SystemExit:
         pass # CLI正常结束会抛 SystemExit
@@ -359,6 +525,10 @@ def _bv_inproc(bvpy: str, argv: list, timeout: int):
         return None
     finally:
         _sys.stdout, _sys.stderr, _sys.argv = old_out, old_err, old_argv
+        if hasattr(mod, "set_log_sink"):
+            mod.set_log_sink(old_sink)      # 摘掉回调：别让它留在这里接别人家的行
+        if old_cache is not None:
+            mod.CACHE = old_cache           # 复原模块属性（同 finally 纪律）
         if old_sess is None:
             os.environ.pop("BILI_SESSDATA", None)
         else:
@@ -416,15 +586,23 @@ def _merge_frames_pass(ev: dict, bvpy: str, target: str, *, start, end, timeout:
         return
 
 
+_DEFAULT_RUNNER = subprocess.run    # `_run_streaming` 靠它判断"是不是真跑子进程"
+
+
 def fetch_text(target: str, *, start: float | None = None, end: float | None = None,
                ocr: bool = True, timeout: int = 1800,
-               runner=subprocess.run) -> dict:
+               runner=None) -> dict:
     """**文字取稿**：先走 `bv.py inspect <target> --subtitle-only --no-video`；
     失败或没字幕时，用 Loom 自带的 ffmpeg + 本地模型转写缓存里已经下下来的音轨。
 
     返回 `{ok:True, 证据, 原文}` 或 `{ok:False, code, text}`，**永不抛异常**。
     一次调用 = 一次对 B 站的外发（由作者点「取稿」触发），函数本身不做任何预检请求。
+
+    `runner` 默认 None = 真跑子进程（`_run_streaming` 会边跑边转进度）。
+    测试给替身时走老的 `capture_output` 语义（替身契约只有 `run(cmd, **kw)`）。
     """
+    if runner is None:
+        runner = _DEFAULT_RUNNER
     target = (target or "").strip()
     if not target:
         return {"ok": False, "code": "no_target", "text": "先给个视频地址。"}
@@ -493,8 +671,7 @@ def fetch_text(target: str, *, start: float | None = None, end: float | None = N
     cmd = [t["python"], t["bvpy"]] + argv
 
     try:
-        r = runner(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                   timeout=timeout, env=_env())
+        r = runner(cmd, capture_output=True, timeout=timeout, env=_env())
     except FileNotFoundError:
         return {"ok": False, "code": "no_python", "text": "叫不起 bv.py（找不到解释器）。"}
     except subprocess.TimeoutExpired:
@@ -505,7 +682,7 @@ def fetch_text(target: str, *, start: float | None = None, end: float | None = N
         return _with_asr({"ok": False, "code": "spawn_failed", "text": f"起不来：{e}"},
                          target, start=start, end=end, runner=runner)
 
-    out, err = (r.stdout or ""), (r.stderr or "")
+    out, err = _decode_out(r.stdout), _decode_out(r.stderr)
     if getattr(r, "returncode", 0) != 0:
         tail = (err or out).strip().splitlines()[-3:]
         return _with_asr({"ok": False, "code": "fetch_failed",

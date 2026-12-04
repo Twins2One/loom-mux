@@ -37,7 +37,8 @@ import re
 import time
 from pathlib import Path
 
-from . import collab, deliberate, partner_tools, proactive, role_contracts, scratchpad
+from . import (collab, deliberate, partner_context, partner_tools, proactive,
+               role_contracts, scratchpad)
 from .agents import load_agent
 from .parse import parse_tool_blocks, strip_protocol_lines, stream_line_relay
 from .request_turn import local_effect
@@ -154,6 +155,10 @@ _TOOL_ASCII = {
     "蒸馏": "distill_corpus",
     "搜书房": "search_library",
     "落笔记": "save_note",
+    # 0.9.0-beta G-3a：书房专用的出卡工具。必须映射——中转商对中文工具名报 invalid（实测 503/11152）。
+    "提教材": "propose_jiaocai",
+    # 2026-11-17：知识顾问专属的「修初稿」（只出卡、不写盘）。同样必须映射。
+    "修初稿": "repair_draft",
 }
 _ASCII_TO_TOOL = {v: k for k, v in _TOOL_ASCII.items()}
 
@@ -359,7 +364,8 @@ def _build_user_prompt(root: Path, role: str, knowledge: list[tuple[str, str]],
 
 def _emit_tool_result(root: Path, role: str, emit, name_cn: str, args: dict, *,
                       ts: str, backend, locked_slot: str = "",
-                      bound_task_id: str = "", conversation_id: str = "", body: str = "") -> dict:
+                      bound_task_id: str = "", conversation_id: str = "", body: str = "",
+                      reasoning: str = "") -> dict:
     """执行一个工具并 emit（两条路共用）。调用方负责处理 proposal 终结。
 
     `locked_slot` 非空且工具是「提设定」时，**强制用会话锁定值覆盖落点**——
@@ -368,6 +374,8 @@ def _emit_tool_result(root: Path, role: str, emit, name_cn: str, args: dict, *,
     F2 修复（分片3）：proposal 事件携带服务端绑定的任务身份
     （task_id/conversation_id）——决策回连（confirm/reject）据此精准落位，
     不再按「role+最近 updated_ms」猜。旧卡（无绑定）回连时明确未关联。
+
+    `reasoning`（0.9.0-beta §4.1）：本轮思维链，**只往工具层传，不 emit、不落盘**。
     """
     if name_cn == "提设定" and locked_slot:
         args = dict(args)
@@ -380,7 +388,7 @@ def _emit_tool_result(root: Path, role: str, emit, name_cn: str, args: dict, *,
     emit({"t": "tool", "name": name_cn, "params": args})
     try:
         ev = partner_tools.run_tool(root, name_cn, args, ts=ts, backend=backend, body=body,
-                                    request_ticket=ticket)
+                                    request_ticket=ticket, reasoning=reasoning)
     except Exception as e:      # noqa: BLE001 - 工具失败不该打断整轮
         ev = {"t": "result", "error": f"{type(e).__name__}: {e}"}
     if ticket is not None and not request_turn.current(ticket):
@@ -391,7 +399,12 @@ def _emit_tool_result(root: Path, role: str, emit, name_cn: str, args: dict, *,
         ev = dict(ev)
         ev["task_id"] = "" if bound_task_id == "__refused__" else bound_task_id
         ev["conversation_id"] = conversation_id or "默认"
+    # 0.9.0-beta E（§4.5-5）：`_side` 必须**先摘掉**再落盘——`emit` 内部会 _append_event，
+    # 连 `_side` 一起写进 jsonl 就等于 §5 事件白名单失效。顺序：主事件 → 副作用事件。
+    ev, sides = partner_tools.split_side(ev)
     emit(ev)
+    for _s in sides:
+        emit(_s)
     return ev
 
 
@@ -564,7 +577,9 @@ def run_turn(root: Path | str, role: str, user_text: str, backend, *, protocol: 
     try:
         agent = load_agent(root, role)
         knowledge = _knowledge_items(root, agent)
-        system = (agent.system_prompt or "").strip()
+        # 0.9.0-beta I-2：统一抬头走**同一个函数**注入（人设之后、第一个非人设块之前）。
+        # 智库这条链与领航员那条各自拼装 system，所以必须两边都调——只写一份文本，别各写一句。
+        system = partner_context.inject_source_header((agent.system_prompt or "").strip())
         system += ("\n\n候选内容和角色历史自述都属于讨论；proposal 事件证明候选已提出，"
                    "confirm 事件才是确认依据。作者把候选内容改过再发来，是新版本，"
                    "旧卡的确认不能证明这个版本已经保存。")
@@ -572,7 +587,23 @@ def run_turn(root: Path | str, role: str, user_text: str, backend, *, protocol: 
         # ——老书的角色提示词是各自一份,改出厂模板碰不到它们;注入才是一次改完全部书生效。
         if proactive.applies(role):
             system = system + "\n\n" + proactive.INSTRUCTION
-        # 谁该问谁(顺带把「本轮的询问人 + 预算」交代给工具层)
+        # 谁该问谁。**2026-11-24 前移到 proactive 之后**（原来是第 6 块、约 55% 位置）。
+        #
+        # 为什么前移（外部 AI 的"引导太靠后"，这一条有实测支撑，不是喜好）：
+        # ① `proactive` 第 1 条要求「能改设定就提候选卡；**还缺信息就把该问的问出来**」——
+        #    「问同事」正是"还缺信息"时的那条路，它在拼装序里却离 proactive 隔了 400+ 字符
+        #    （advice/deliberate 各一段），语义上断开了。
+        # ② 实测位置：原序里它起始于 system 的 55~56%，**后面还压着 2269 字符的工具契约**
+        #    —— 既不在开头（人设优先）也不在结尾（末尾更服从），两头的好处都没吃到。
+        # ③ 移到 proactive 之后、deliberate 之前，顺带得到一个额外好处：
+        #    `deliberate` 第 3 条里还有一句「中途缺证据就去查：读文件、看地基、**问同事**」
+        #    ⇒ 详细引导在前、短提醒在后，正好构成"先说清 + 末尾再点一次"。
+        # 模式轮开始快照（2026-11-17 自检：不现读 prefs，避免同轮内提示档与轮数档不一致）。
+        # 安静 → 问同事只在真卡住时；默认/主动思考 → 跨域判断也问（collab.instruction 分叉）。
+        _colleague_txt = collab.instruction(role, _action_mode())
+        if _colleague_txt:
+            system = system + "\n\n" + _colleague_txt
+        # 产物落点契约 / 只挑不改的角色要给方案
         for _extra in (role_contracts.contract_text(role), role_contracts.advice_text(role)):
             if _extra:
                 system = system + "\n\n" + _extra
@@ -580,10 +611,23 @@ def run_turn(root: Path | str, role: str, user_text: str, backend, *, protocol: 
         _delib = deliberate.instruction(role)
         if _delib:
             system = system + "\n\n" + _delib
-        _colleague_txt = collab.instruction(role)
-        if _colleague_txt:
-            system = system + "\n\n" + _colleague_txt
         collab.begin_turn(role)
+        # 本轮上下文（0.9.0-beta E，§4.5-1）：模式快照 / via（议事还是私聊）/ 角色 / 作者原话判定。
+        # `begin_turn` 内部也会调 `collab.begin_turn`——上面那行是既有行为，这里不删（顺序不变）。
+        from . import action_gate as _action_gate
+        _action_gate.begin_turn(role=role, via=((extra or {}).get("via") or ""),
+                                author_text=user_text)
+
+        def _on_cards(cards: list[dict], reasoning: str, said: str) -> None:
+            """卡已落盘之后触发自检（裁定 ③ 异步：卡先上屏、结论后到）。"""
+            if not cards:
+                return
+            try:
+                from . import proposal_review as _pr
+                _pr.spawn(cards, emit=_emit, root=root, reasoning=reasoning, said=said,
+                          author_text=user_text, mode=_action_gate.mode(), ts=ts)
+            except Exception:      # noqa: BLE001 - 自检是旁路，绝不许把一轮对话搞崩
+                pass
         # 协议由作者选(text / json / native / 空=自动)。
         # native 想要的是"结构化 tool_calls",前提是后端真有这个能力;没有就**降级并说清**,
         # 而不是静默用文本协议(那样作者会以为自己在用 native)。
@@ -622,12 +666,12 @@ def run_turn(root: Path | str, role: str, user_text: str, backend, *, protocol: 
             _run_fc(root, role, backend, system, knowledge, user_text, _emit, ts,
                     should_cancel, locked_slot, resume,
                     prepared=prepared, conversation_id=conversation_id,
-                    task_plan_active=_task_plan_active)
+                    task_plan_active=_task_plan_active, on_cards=_on_cards)
         else:
             _run_text(root, role, backend, system, knowledge, user_text, _emit, ts,
                       should_cancel, locked_slot, resume,
                       prepared=prepared, conversation_id=conversation_id,
-                      task_plan_active=_task_plan_active)
+                      task_plan_active=_task_plan_active, on_cards=_on_cards)
     except Exception as e:      # noqa: BLE001 - 兜底，别让流挂死
         _emit({"t": "error", "text": f"{type(e).__name__}: {e}"})
 
@@ -892,8 +936,13 @@ def _finish_turn(root: Path, role: str, conversation_id: str, say: str,
 def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: str,
             _emit, ts: str, should_cancel, locked_slot: str = "",
             resume: bool = False, prepared: dict | None = None,
-            conversation_id: str = "", task_plan_active: bool = False) -> None:
-    """function calling 路径：模型直接返回结构化 tool_calls，参数不经文本解析。"""
+            conversation_id: str = "", task_plan_active: bool = False,
+            on_cards=None) -> None:
+    """function calling 路径：模型直接返回结构化 tool_calls，参数不经文本解析。
+
+    `on_cards(cards, reasoning, said)`：本轮真出了候选卡时在**卡已落盘之后**回调一次
+    （调用方据此触发异步自检，裁定 ③）。不给回调 = 老行为。
+    """
     _bound_task_id = ((prepared.get("task") or {}).get("task_id", "")
                       if prepared and prepared.get("task") else "__refused__")  # 固定入口无任务绑定
     tools = _tools_schema(locked_slot, role)
@@ -908,6 +957,33 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
     # 2026-11-08 审查修正(#3)：session 内帧图缓冲——工具结果里的采样帧图剥离后存这里，
     # 在下一次 complete_with_tools 的 user 消息中以真 image_url 部分附带（不进持久历史）。
     pending_imgs: list[dict] = []
+
+    # 0.9.0-beta P1b：流式 FC 的预览回调。**用 accepts_kwarg 探测**再传——
+    # 不少测试替身的 complete_with_tools 只有 (messages, tools, max_chars)，
+    # 硬传 on_chunk 会 TypeError（文本路径那边也是这么防的，见 :1054）。
+    def _fc_preview(text: str) -> None:
+        if should_cancel is not None and should_cancel():
+            return
+        _emit({"t": "assistant_delta", "ts": ts, "text": text})
+
+    def _fc_reasoning(text: str) -> None:
+        """思维链预览（transient，**不落盘**、不进 events 的权威面）：与领航员 `partner._on_reasoning` 同性质。
+
+        2026-11-17 起智库侧前端已认 `reasoning_delta`（`app.js` 的 agent 流读取器，且**不会**顺手清空正文预览），
+        所以这里才敢发；在那之前发它会把正在预览的正文抹掉。
+        """
+        if should_cancel is not None and should_cancel():
+            return
+        if text.strip():
+            _emit({"t": "reasoning_delta", "ts": ts, "text": text})
+
+    _fc_kwargs: dict = {}
+    from .backends import accepts_kwarg as _accepts_kwarg    # 延迟 import（与 :1054 同款，避免环）
+    # 探测方法要指对：这两个回调传给 complete_with_tools（不是 complete）
+    if _accepts_kwarg(backend, "on_chunk", method="complete_with_tools"):
+        _fc_kwargs["on_chunk"] = _fc_preview
+    if _accepts_kwarg(backend, "on_reasoning", method="complete_with_tools"):
+        _fc_kwargs["on_reasoning"] = _fc_reasoning
     for rnd in range(_tool_rounds(role)):
         if should_cancel is not None and should_cancel():
             return
@@ -920,11 +996,14 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
                 {"type": "text", "text": "（上面工具结果附带的采样帧图，请结合画面分析。）"},
                 *_imgs_now,
             ]})
-        res = backend.complete_with_tools(messages, tools, max_chars=2048)
+        res = backend.complete_with_tools(messages, tools, max_chars=2048, **_fc_kwargs)
         if should_cancel is not None and should_cancel():
             return
         content = (res.get("content") or "").strip()
         calls = res.get("tool_calls") or []
+        # 0.9.0-beta B 项（P1a）：思维链只在本轮内存里流转——**不落盘、不进 messages、不 emit 成事件**。
+        # 老后端/非思考型供应商没有这个键（`complete_with_tools` 返回里补的是 ""），.get 兜底即可。
+        reasoning = (res.get("reasoning") or "").strip()
         if content and not calls and re.search(r"(?:已(?:经)?|我(?:调用|提好|生成)).{0,12}(?:保存|落库|候选卡|提设定)|already saved", content, re.I):
             content = "【本段完成说法未经本轮工具回执核验】\n" + content
             _emit({"t": "status", "code": "action_unverified", "text": "模型完成自述不等于工具成功，请以候选卡及确认回执为准。"})
@@ -957,6 +1036,7 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
         })
 
         emitted_proposal = False
+        round_cards: list[dict] = []
         for i, c in enumerate(calls[:_MAX_TOOLS_PER_MSG]):
             name_cn = _ASCII_TO_TOOL.get(c.get("name") or "", c.get("name") or "")
             args = _parse_args(c.get("arguments") or "")
@@ -964,11 +1044,13 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
                                    ts=f"{ts}-{rnd + 1}-{i}", backend=backend,
                                    locked_slot=locked_slot,
                                    bound_task_id=_bound_task_id,
-                                   conversation_id=conversation_id)
+                                   conversation_id=conversation_id,
+                                   reasoning=reasoning)
             if ev.get("cancelled"):
                 return
             if ev.get("t") == "proposal":
                 emitted_proposal = True
+                round_cards.append(ev)
 
             # 熔断：同工具同因连续失败（锁定模式 2 次 / 自由模式 3 次）
             if _is_failed(ev):
@@ -1004,6 +1086,9 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
                                      if isinstance(t, (int, float))][:6],
                     })
         if emitted_proposal:
+            # 自检在卡落盘之后触发（裁定 ③ 异步）；N 张卡合并成一次调用。
+            if on_cards is not None:
+                on_cards(round_cards, reasoning, content)
             _finish_turn(root, role, conversation_id, content, _emit, ts, True,
                          bound_task_id=_bound_task_id)
             return          # 候选卡已发 = 交作者拍板，本轮终结（防重复卡）
@@ -1012,7 +1097,8 @@ def _run_fc(root: Path, role: str, backend, system: str, knowledge, user_text: s
 def _run_text(root: Path, role: str, backend, system: str, knowledge, user_text: str,
               _emit, ts: str, should_cancel, locked_slot: str = "",
               resume: bool = False, prepared: dict | None = None,
-              conversation_id: str = "", task_plan_active: bool = False) -> None:
+              conversation_id: str = "", task_plan_active: bool = False,
+              on_cards=None) -> None:
     """文本协议路径（兜底）：`TOOL:` / `用:` + ```loom 围栏。后端没有 tools 能力时用。"""
     _bound_task_id = ((prepared.get("task") or {}).get("task_id", "")
                       if prepared and prepared.get("task") else "__refused__")  # 固定入口无任务绑定
@@ -1105,6 +1191,7 @@ def _run_text(root: Path, role: str, backend, system: str, knowledge, user_text:
             return
 
         emitted_proposal = False
+        round_cards: list[dict] = []
         for i, tool in enumerate(tools[:_MAX_TOOLS_PER_MSG]):
             ev = _emit_tool_result(root, role, _emit, tool["name"], tool["params"],
                                    body=tool.get("body") or "", ts=f"{ts}-{rnd + 1}-{i}", backend=backend,
@@ -1115,6 +1202,7 @@ def _run_text(root: Path, role: str, backend, system: str, knowledge, user_text:
                 return
             if ev.get("t") == "proposal":
                 emitted_proposal = True
+                round_cards.append(ev)
 
             if _is_failed(ev):
                 sig = _fail_sig(tool["name"], ev)
@@ -1146,6 +1234,9 @@ def _run_text(root: Path, role: str, backend, system: str, knowledge, user_text:
                                      if isinstance(t, (int, float))][:6],
                     })
         if emitted_proposal:
+            # 自检在卡落盘之后触发（裁定 ③ 异步）。文本路径没有思维链 ⇒ 自检按裁定 ⑤ 只比正文。
+            if on_cards is not None:
+                on_cards(round_cards, "", say)
             _finish_turn(root, role, conversation_id, say, _emit, ts, True,
                          bound_task_id=_bound_task_id)
             return

@@ -198,8 +198,8 @@ def _openai_compat_error(e: Exception) -> LoomBackendError:
     return LoomBackendError(render("model_call_failed", detail=msg), code="model_call_failed")
 
 
-def accepts_kwarg(backend, name: str) -> bool:
-    """`backend.complete` 是否声明了 `name` 形参(或用 `**kwargs` 兜底吃掉任意关键字)。
+def accepts_kwarg(backend, name: str, method: str = "complete") -> bool:
+    """`backend.<method>` 是否声明了 `name` 形参(或用 `**kwargs` 兜底吃掉任意关键字)。
 
     两条 agent 通道(伙伴对话 / 写章循环)都要按需传后加的关键字参数(`agent_mode` 解 CLI
     反 agent 护栏、`on_reasoning` 收思考型后端的思维链)——但这些参数都是 Backend Protocol
@@ -208,10 +208,15 @@ def accepts_kwarg(backend, name: str) -> bool:
     无此能力的后端优雅退化成不传,行为与改动前完全一致。
 
     这是「不进 Protocol、只对声明者传」的通用套路(刻意不动 Backend Protocol)。
+
+    `method`（0.9.0-beta P2 修漏）：**FC 路径要探 `complete_with_tools`，不是 `complete`**。
+    原实现只看 `complete`，而这两个方法的形参是**各自独立**的——一个只给
+    `complete_with_tools` 加了回调的后端会被判成"不支持"，于是流式预览与思维链预览
+    静默失效（真后端恰好两边都有，所以只有测试替身会露出来，这是个潜在的哑弹）。
     """
     import inspect
     try:
-        params = inspect.signature(backend.complete).parameters
+        params = inspect.signature(getattr(backend, method)).parameters
     except (TypeError, ValueError, AttributeError):
         return False
     return name in params or any(
@@ -310,12 +315,52 @@ class _NS:
         self.__dict__.update(kw)
 
 
+def _usage_fields(u) -> dict:
+    """从 usage（SDK 对象或 dict）里取三基数 + **前缀缓存命中数**，缺的键不塞。
+
+    为什么补缓存在（2026-11-24，提示词优化 §四）：`last_usage` 原来只抄
+    `prompt_tokens/completion_tokens/total_tokens`，于是「这一轮的提示词有多少
+    命中了供应商的前缀缓存」这件事**在任何地方都读不到**——账本记不到、审计记不到，
+    提示词改动到底省没省缓存费只能靠猜。
+
+    两种供应商写法都认：
+      - DeepSeek / OpenAI 新版：`usage.prompt_tokens_details.cached_tokens`
+      - DeepSeek 老字段：`usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
+
+    **不猜、不补零**：供应商没给就整段不出现在 dict 里（`runlog` 的诚实条款是
+    「取不到不编」，这里沿用同一条）。这样 `'prompt_tokens_details' not in tokens`
+    本身就等于"这家没报"。"""
+    def _g(name):
+        if isinstance(u, dict):
+            return u.get(name)
+        return getattr(u, name, None)
+
+    out = {
+        "prompt_tokens": _g("prompt_tokens"),
+        "completion_tokens": _g("completion_tokens"),
+        "total_tokens": _g("total_tokens"),
+    }
+    for _k in ("prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+        _v = _g(_k)
+        if _v is not None:
+            out[_k] = _v
+    _d = _g("prompt_tokens_details")
+    _cached = None
+    if _d is not None:
+        if isinstance(_d, dict):
+            _cached = _d.get("cached_tokens")
+        else:
+            _cached = getattr(_d, "cached_tokens", None)
+    if _cached is not None:
+        # 统一成 OpenAI 新版形状（字典），下游按同一个键读，不必分供应商
+        out["prompt_tokens_details"] = {"cached_tokens": _cached}
+    return out
+
+
 def _usage_obj(u):
     if not u:
         return None
-    return _NS(prompt_tokens=u.get("prompt_tokens"),
-               completion_tokens=u.get("completion_tokens"),
-               total_tokens=u.get("total_tokens"))
+    return _NS(**_usage_fields(u))
 
 
 def _resp_obj(obj):
@@ -442,6 +487,47 @@ class _LiteOpenAI:
         self.chat = _NS(completions=_LiteCompletions(api_key, base_url, timeout))
 
 
+def _absorb_tool_chunk(acc: dict, order: list, tc, cur_key: str) -> str:
+    """把流式 `tool_calls` 的**一个分片**并进桶，返回"当前桶 key"。
+
+    分桶规则来自实机形状（P0 探针）：本地端点单调用时 `tool_calls[*].index` **恒为 0**，
+    所以不能只按 index 分桶，否则两个调用会被缝成一个（参数拼成一串废 JSON）。
+    - 帧带 `id` ⇒ 用 id 开/找桶；
+    - 不带 id ⇒ 接到「当前桶」；`index` 与当前桶不同才另开一桶（用 `idx:<n>`）。
+    """
+    idx = getattr(tc, "index", None)
+    cid = getattr(tc, "id", "") or ""
+    fn = getattr(tc, "function", None)
+    name = (getattr(fn, "name", "") or "") if fn is not None else ""
+    args = (getattr(fn, "arguments", "") or "") if fn is not None else ""
+
+    if cid and cid not in acc:
+        key = cid
+    elif cur_key and (idx is None or acc[cur_key].get("_idx") == idx):
+        key = cur_key
+    elif idx is not None:
+        key = "idx:%s" % idx
+    else:
+        key = cur_key or "idx:0"
+
+    slot = acc.get(key)
+    if slot is None:
+        slot = {"id": "", "name": "", "arguments": "", "_idx": idx}
+        acc[key] = slot
+        order.append(key)
+    if cid:
+        slot["id"] = cid
+    if name:
+        # 名字通常只在首帧给一次；有的端点会重复首帧，重复的**不要**再拼一遍
+        if not slot["name"]:
+            slot["name"] = name
+        elif name != slot["name"]:
+            slot["name"] += name
+    if args:
+        slot["arguments"] += args
+    return key
+
+
 class OpenAICompatBackend:
     """OpenAI 兼容 HTTP 后端:DeepSeek(锁死 base_url)和 openai_compat(自填 base_url)共用。"""
 
@@ -454,7 +540,9 @@ class OpenAICompatBackend:
         family = spec.get("error_family", "generic")   # 异常映射按注册表字段分发(S7)
         self._empty_code = "deepseek_empty_response" if family == "deepseek" else "model_empty_response"
         self._map = _deepseek_error if family == "deepseek" else _openai_compat_error
-        self.last_usage: dict | None = None   # 最近一次调用的 usage:{prompt_tokens, completion_tokens, total_tokens}
+        # 最近一次调用的 usage。三基数总有；`prompt_tokens_details.cached_tokens`
+        # ／ `prompt_cache_hit_tokens` 只在供应商真的报了才在（见 _usage_fields）。
+        self.last_usage: dict | None = None
         # 最近一次调用的 finish_reason("stop"/"length"/...)。存在的理由:长度只是"撞没撞上限"
         # 的间接指标,finish_reason 才是权威信号——审计与自动补预算都要靠它(见 _complete_nonstream)。
         self.last_finish: str = ""
@@ -499,11 +587,7 @@ class OpenAICompatBackend:
         # usage 记录(优先调真实数据)
         if hasattr(resp, "usage") and resp.usage is not None:
             u = resp.usage
-            self.last_usage = {
-                "prompt_tokens": getattr(u, "prompt_tokens", None),
-                "completion_tokens": getattr(u, "completion_tokens", None),
-                "total_tokens": getattr(u, "total_tokens", None),
-            }
+            self.last_usage = _usage_fields(u)
         finish = getattr(ch, "finish_reason", None) or ""
         self.last_finish = finish          # 账本/守卫要读,别只回给调用方
         return ((ch.message.content or "").strip(), finish,
@@ -602,11 +686,7 @@ class OpenAICompatBackend:
                 # 流式结束:从最后帧取 usage(优先调真实数据)
                 if ev is not None and hasattr(ev, "usage") and ev.usage is not None:
                     u = ev.usage
-                    self.last_usage = {
-                        "prompt_tokens": getattr(u, "prompt_tokens", None),
-                        "completion_tokens": getattr(u, "completion_tokens", None),
-                        "total_tokens": getattr(u, "total_tokens", None),
-                    }
+                    self.last_usage = _usage_fields(u)
                 text = "".join(parts).strip()
                 if not text:
                     # 流式空响应:有的端点流里只发 reasoning、正文帧一条不发。回退非流式重取一次
@@ -642,18 +722,39 @@ class OpenAICompatBackend:
 
     @gated
     def complete_with_tools(self, messages: list[dict], tools: list[dict], *,
-                            max_chars: int | None = None) -> dict:
+                            max_chars: int | None = None,
+                            on_chunk: OnChunk | None = None,
+                            on_reasoning: OnChunk | None = None) -> dict:
         """function calling 版。
 
-        返回 {"content": str, "tool_calls": [{"id","name","arguments"}]}。
+        返回 {"content": str, "tool_calls": [{"id","name","arguments"}], "reasoning": str}。
+        `reasoning` 是思考型供应商的思维链（无该字段时为空串），**只给调用方本轮用，绝不落盘**（§4.1）。
         调用方用 `hasattr(backend, "complete_with_tools")` 探测：有就走结构化工具调用，
         没有就退回文本协议（`用:`/`TOOL:` 那套）。
 
         **为什么值得单独开一条路**：文本协议三次真机实测——模型要么把调用写进正文、
         要么参数只留第一行。function calling 下这些都不存在：模型不需要"写格式"，
         参数由服务端按 JSON Schema 约束，实测 content 也完整。
+
+        **流式（0.9.0-beta P1b）**：给了 `on_chunk`/`on_reasoning` 才走 `stream=True`；
+        **一个都不给 ⇒ 走非流式、行为与加这两个参数之前逐字一致**（既有调用方与测试替身不受影响）。
+        流式不可用（端点不认 / 分片异常）时**自动回落非流式一次**，只在本进程 stderr 留一行，不抛给调用方。
         """
         max_tokens = _budget_tokens(self.provider, max_chars)
+        if on_chunk is None and on_reasoning is None:
+            return self._fc_nonstream(messages, tools, max_tokens)
+        try:
+            return self._fc_stream(messages, tools, max_tokens, on_chunk, on_reasoning)
+        except Exception as e:      # noqa: BLE001 - 回落是设计，不是兜底:端点不支持流式不该让作者看到报错
+            try:
+                print(f"[FC流式不可用] {type(e).__name__}: {e} —— 本次回落非流式",
+                      file=__import__("sys").stderr, flush=True)
+            except Exception:       # noqa: BLE001
+                pass
+            return self._fc_nonstream(messages, tools, max_tokens)
+
+    def _fc_nonstream(self, messages: list[dict], tools: list[dict], max_tokens: int) -> dict:
+        """非流式 FC（原实现，逐字保留；`reasoning` 见 §4.1）。"""
         try:
             resp = self._client.chat.completions.create(
                 model=self.model, messages=messages, max_tokens=max_tokens,
@@ -666,11 +767,7 @@ class OpenAICompatBackend:
         self.last_finish = getattr(ch, "finish_reason", None) or ""
         if hasattr(resp, "usage") and resp.usage is not None:
             u = resp.usage
-            self.last_usage = {
-                "prompt_tokens": getattr(u, "prompt_tokens", None),
-                "completion_tokens": getattr(u, "completion_tokens", None),
-                "total_tokens": getattr(u, "total_tokens", None),
-            }
+            self.last_usage = _usage_fields(u)
         calls = []
         for t in (getattr(msg, "tool_calls", None) or []):
             fn = getattr(t, "function", None)
@@ -679,8 +776,93 @@ class OpenAICompatBackend:
                 "name": getattr(fn, "name", "") or "",
                 "arguments": getattr(fn, "arguments", "") or "",
             })
+        # 0.9.0-beta B 项（P1a）：把思考型供应商的思维链**交给调用方**，但只在本轮内存里流转——
+        # 本方法不写任何文件、不 emit、不把它塞进返回值之外的任何地方。落盘禁令见
+        # docs/0.9.0-beta-技术设计与施工文档-20261117.md §4.1（T-1 会扫 jsonl 断言搜不到原文）。
+        # 写法与 complete() 的流式路径同口径（backends.py:583-584）：非思考型供应商**没有**这个属性，
+        # 直接 msg.reasoning_content 会 AttributeError，所以必须 getattr 兜底。
+        reasoning = getattr(msg, "reasoning_content", None) or ""
         return {"content": (getattr(msg, "content", None) or "").strip(),
-                "tool_calls": calls}
+                "tool_calls": calls,
+                "reasoning": reasoning.strip()}
+
+    def _fc_stream(self, messages: list[dict], tools: list[dict], max_tokens: int,
+                   on_chunk: OnChunk | None, on_reasoning: OnChunk | None) -> dict:
+        """流式 FC：content/reasoning 边收边回调，tool_calls 按 id/index 分桶聚合后一次返回。
+
+        分桶规则（实机形状决定，不是照抄规范）：
+        - 本地端点单调用时 `tool_calls[*].index` **恒为 0**（P0 实测），所以**不能只按 index 分桶**；
+        - 每个调用开始的帧带 `id`+`name`，后续帧只带 index + arguments 碎片 ⇒
+          **有 id 就用 id 开新桶**；无 id 时接到「当前桶」；`index` 与当前桶不同才另开一桶。
+        """
+        stream = self._client.chat.completions.create(
+            model=self.model, messages=messages, max_tokens=max_tokens,
+            temperature=0.9, tools=tools, tool_choice="auto", stream=True,
+        )
+        parts: list[str] = []
+        text_buf = ""
+        rbuf = ""
+        think: list[str] = []
+        acc: dict[str, dict] = {}
+        order: list[str] = []
+        cur = ""
+        finish = ""
+        usage = None
+        broke = ""
+        try:
+            for ev in stream:
+                if getattr(ev, "usage", None) is not None:
+                    usage = ev.usage
+                chs = getattr(ev, "choices", None) or []
+                if not chs:
+                    continue
+                ch = chs[0]
+                finish = getattr(ch, "finish_reason", None) or finish
+                d = getattr(ch, "delta", None)
+                if d is None:
+                    continue
+                # 思考流：必须在 content 空守卫之前读（思考帧 content=None）
+                rc = getattr(d, "reasoning_content", None)
+                if rc:
+                    think.append(rc)
+                    rbuf += rc
+                    if on_reasoning is not None and (len(rbuf) >= 12 or rbuf[-1] in "。\n!?！？…,，、"):
+                        on_reasoning(rbuf)
+                        rbuf = ""
+                delta = getattr(d, "content", None) or ""
+                if delta:
+                    parts.append(delta)
+                    text_buf += delta
+                    if on_chunk is not None and (len(text_buf) >= 8 or text_buf[-1] in "。\n!?！？…"):
+                        on_chunk(text_buf)
+                        text_buf = ""
+                for tc in (getattr(d, "tool_calls", None) or []):
+                    cur = _absorb_tool_chunk(acc, order, tc, cur)
+        except Exception as e:      # noqa: BLE001 - 流中途断属于"已知可发生"，见下面分流
+            broke = f"{type(e).__name__}: {e}"
+            # 一个字都还没攒到 ⇒ 这条流等于没开始，交回上层回落非流式（会是一次新请求）
+            if not parts and not acc and not think:
+                raise
+            # 已经攒到东西 ⇒ **用已聚合内容返回，绝不重发**（§4.2-A：重发会二次计费、
+            # 还会把同一段正文再往前端推一遍）
+            try:
+                print(f"[FC流式中断] {broke} —— 用已聚合内容返回，不重发",
+                      file=__import__("sys").stderr, flush=True)
+            except Exception:       # noqa: BLE001
+                pass
+        if rbuf and on_reasoning is not None:
+            on_reasoning(rbuf)
+        if text_buf and on_chunk is not None:
+            on_chunk(text_buf)
+        self.last_finish = finish or ("length" if broke and finish == "length" else finish or "")
+        if usage is not None:
+            self.last_usage = _usage_fields(usage)
+        calls = [{"id": acc[k]["id"], "name": acc[k]["name"],
+                  "arguments": acc[k]["arguments"]} for k in order]
+        return {"content": "".join(parts).strip(),
+                "tool_calls": calls,
+                "reasoning": "".join(think).strip()}
+
 
 
 class ClaudeCodeBackend:
@@ -841,7 +1023,11 @@ class DemoBackend:
             # tool block…）」,全库再无「可用工具」这个子串 —— 于是伙伴通道每轮都掉进
             # 上面那条访谈出题卡,demo 伙伴对话退化成永远同一张卡(而且测试只断言 "(demo)"
             # 在场,一直是绿着错)。改用契约段独有的稳定串,与下面「用:提交」同一套路子。
-            if "## Tools" in system:
+            # 2026-11-16 二修:原来拿「## Tools」当判据也不稳 —— 人设文档里只要提到这个
+            # 标题(整理提示词时就在领航员.md 里写过一次),访谈出题那条路就会被误判成
+            # 伙伴对话,`test_demo_navigator_end_to_end_card` 当场变红。判据改用契约段
+            # 里那句谁都不会抄的说明文字,文档怎么改措辞都不撞。
+            if "要动手就必须写 tool block" in system:
                 return _demo_nav_partner_reply(user)
             return _DEMO["nav"]   # 访谈出题:格式必须合规能解析成卡(问: + 2-4 个候选)
         # 写章 agent 循环(agent 模式):system 是 writeloop._SYSTEM + 工具契约,
@@ -907,9 +1093,11 @@ _DEMO = {
     ),
     "nav_partner_propose": (
         "(demo)我先把这条记成一张候选卡,你看看对不对——\n"
-        "用:提设定\n"
-        "落点:外置大脑/设定集/00-立项.md#题材\n"
-        "内容:(demo 候选)废土复仇流,金手指是「借命」"
+        "```loom\n"
+        "TOOL: 提设定\n"
+        "落点: 外置大脑/设定集/00-立项.md#题材\n"
+        "内容: (demo 候选)废土复仇流,金手指是「借命」\n"
+        "```"
     ),
     "nav_partner_wrap": (
         "(demo)这张候选卡先记这儿,你确认后就正式落盘;demo 试玩到这里先告一段落。"

@@ -6,6 +6,9 @@
 - 登录态 = HMAC 签名 cookie（secret 首次生成落 ~/.loom/account.secret，0600）
 - 书房页面**不强制登录**（boot 默认直接进）——壳只提供"有账户这回事"的骨架，
   强制鉴权等正式账户系统再做（避免半夜把作者锁在外面）
+- **只允许一个账户**（2026-11-17 作者拍板）：`register` 与 `nopass_create` 两条入口
+  在插入前都过 `_block_second_account()`。理由是数据归属——Loom 全部书房/写作数据都在
+  `~/.loom` 这**一个**数据区里，按账户分数据的迁移没做，多开账户等于多人共用一个库。
 
 2026-11-04 体验八点裁定扩充：
 - 密保问题/答案（答案 pbkdf2 存哈希）→ 忘记密码走「密保问答 → 签发一次性重置令牌 → 重置」
@@ -95,6 +98,28 @@ def _hash_pw(pw: str, salt: bytes) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"), salt, _ITER)
 
 
+_ONE_ONLY_MSG = ("这台电脑已经有一个账户了（{name}）。Loom 目前按「一个账户一份数据」设计："
+                 "所有书房与写作数据都归这一个账户，再建第二个就等于两个人共用一个数据区，"
+                 "所以先挡住了。要换人用，就先退出登录、再用那个账户登录。")
+
+
+def _existing_account() -> str | None:
+    """本机已有账户的名字（没有则 None）。单账户闸的唯一判据（2026-11-17 作者拍板）。"""
+    conn = _db()
+    try:
+        row = conn.execute("SELECT name FROM account ORDER BY id LIMIT 1").fetchone()
+    finally:
+        conn.close()
+    return row[0] if row else None
+
+
+def _block_second_account() -> None:
+    """已经有一个账户就拒掉第二个（注册与无密码建号两条入口都走这里）。"""
+    name = _existing_account()
+    if name:
+        raise HTTPException(409, _ONE_ONLY_MSG.format(name=name))
+
+
 class _Auth(BaseModel):
     name: str
     password: str
@@ -170,6 +195,7 @@ def register(body: _Register, response: Response) -> dict:
     name = body.name.strip()
     if not (1 <= len(name) <= 32):
         raise HTTPException(400, "用户名 1-32 字。")
+    _block_second_account()        # 2026-11-17 作者拍板：本机只允许一个账户
     if len(body.password) < 4:
         raise HTTPException(400, "密码至少 4 位（壳阶段先这么着）。")
     salt = secrets.token_bytes(16)
@@ -264,6 +290,7 @@ def nopass_create(body: _NoPassCreate) -> dict:
     name = body.name.strip()
     if not (1 <= len(name) <= 32):
         raise HTTPException(400, "用户名 1-32 字。")
+    _block_second_account()        # 2026-11-17 作者拍板：本机只允许一个账户
     salt = secrets.token_bytes(16)
     # pwhash 存随机废值（列 NOT NULL）——无密码账户永远不走密码校验路径
     dummy = _hash_pw(secrets.token_hex(16), salt)

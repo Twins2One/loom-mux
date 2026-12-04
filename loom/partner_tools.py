@@ -32,6 +32,27 @@ from .request_turn import tool_scope, StaleRequest
 _READ_MAX_CHARS = 3000   # 单条工具结果预算(spec §4 常量表:单条工具结果 ≤3k 字)
 
 
+# 「问同事」的可调用名单**(派生，不手写)**（2026-11-24）。
+#
+# 为什么不能写死成 `roles=("大纲师", ...)`：`collab.COLLEAGUES` 是那张"谁该问谁"表，
+# 改了表却没改这里，就会出现**表里能问、工具却看不见**（或反过来）——正是上一轮
+# 「加人没跟」那个家族的第 N 个成员。派生之后只有一处真相。
+#
+# 为什么是模块级常量而不是在 ToolSpec 里现算：`roles` 是 dataclass 字段，
+# 只在模块加载时求值一次；而 `collab` 是纯数据模块（不 import 任何 loom 内部模块），
+# 在这里 import 它不会成环（`journey`/`slots`/`agent_chat` 都不在 collab 的依赖里）。
+def _consult_roles() -> tuple[str, ...]:
+    try:
+        from . import collab
+
+        return tuple(sorted(collab.COLLEAGUES))
+    except Exception:        # noqa: BLE001 - 派生失败退回"人人可用"，别把注册表拖崩
+        return ()
+
+
+_CONSULT_ROLES = _consult_roles()
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
@@ -39,13 +60,59 @@ class ToolSpec:
     desc: str
     handler: Callable
     mutates: bool
-    # 工具开始按角色分了。「改指纹」是语料分析师的专属活(改的是写手/润色师
-    # 都照着的硬约束),让设定师也能调它等于开了一扇越权门;空元组 = 人人可用(老行为)。
+    # 工具开始按角色分了。空元组 = 人人可用(老行为)。
+    # **当前只有两条设了 roles**:`提教材` / `修初稿`,都限「知识顾问」。
+    # 「改指纹」**没有** roles —— 2026-10-25 起它是人人可调(语料分析师已工具化,见
+    # 下方 REGISTRY 里那条的注释)。别按旧注释把它想成语料分析师的专属门:
+    # 那扇门 2026-10-25 就拆了,写手/设定师现在照样能提「改指纹」候选卡。
     roles: tuple[str, ...] = ()
     # 内容是不是「设定正文」。False = 不走 `_prepare_content` 那两道机械清理
     # (截对白行 / 剥尾部落话)——那两道是给「写进设定集」的卡设计的;写作指纹里的
     # anchor 例句允许是第一人称对白,拿人名册去截它反而会砍掉作者的原话。
     setting_body: bool = True
+    # 0.9.0-beta 裁定 ④（2026-11-17）：这些参数**可缺省**（不进 schema 的 required）。
+    # 目前只有「提设定」的 `事实` 用它：模型不给也要照出卡，不能因为少一个可选参数就整卡失败。
+    optional: tuple[str, ...] = ()
+    # 出卡后跑不跑「只做删除」的那道自检（`_agent_review`）。默认跑。
+    # 唯一关掉的是「修初稿」：它的正文是逐字转写，让质检去 CUT 一句等于从证据里
+    # 删掉一句话——那是修复的反面。**关自检不是省一次调用**，是语义上不该跑。
+    review: bool = True
+
+
+# ── 「修初稿」重提炼要点（0.9.0-beta T10）──────────────────────────────────────
+# 作者 2026-11-22 裁：修复稿的要点要能按干净转写**重新提炼**。
+# 但「修初稿 = 不联网、不调模型」这条承诺有测试钉着、也有价值，所以做成**可选**开关：
+# 默认一个模型调用都不发；只有卡上 `重提炼要点` 被显式打开时才调一次。
+_POINTS_MAX_CHARS = 400         # 要点输出预算（5-8 条一行一条，400 字足够）
+_POINTS_INPUT_CHARS = 6000      # 喂给模型的转写上限（真机一条能到 1 万字以上，必须截）
+_POINTS_SYSTEM = (
+    "你是资料整理员。作者给你一份**已经干净的**视频转写，你把它的要点提炼出来。\n\n"
+    "要求：\n"
+    "1. **只根据这份转写**，不许补充转写里没有的事实、书名、链接、时间戳。\n"
+    "2. 提炼 5-8 条要点，**一条一行**，以「- 」开头。\n"
+    "3. 只输出要点本身：不要标题、不要前言、不要总结句、不要「以下是……」这类话。\n"
+    "4. 说人话，每条一句话，别堆术语，不复述原句，要提炼。"
+)
+
+
+def _truthy(v) -> bool:
+    """`重提炼要点` 这类「可选开关」参数的取值判定（模型可能给 字符串/bool/数字）。
+
+    只认明确为真的写法；空串 / "否" / "false" / "0" 一律当没开——默认必须是**不调模型**。
+    """
+    if isinstance(v, bool):
+        return v
+    s = str(v or "").strip().lower()
+    return s not in ("", "0", "false", "no", "n", "否", "不", "none", "null", "off")
+
+
+def _backend_complete(backend, system: str, user: str, *, max_chars: int) -> str:
+    """调一次后端。只传它认的 kwargs（测试替身与 CLI 后端的 `complete` 签名不完全一样）。"""
+    from .backends import accepts_kwarg as _ak
+    kw = {}
+    if _ak(backend, "max_chars"):
+        kw["max_chars"] = max_chars
+    return backend.complete(system, user, **kw) or ""
 
 
 # ── 路径守卫:safe_join(机制守卫①)+ 点开头段拒(机制守卫②)+ 白名单谓词 ──────────
@@ -142,7 +209,32 @@ def _handle_kandiji(root: Path) -> str:
     return "\n".join(lines) if lines else "(暂无可扫描的槽位)"
 
 
-def _handle_tishe(root: Path, 落点: str = "", 内容: str = "") -> dict:
+def _parse_fact_entries(raw) -> list[dict]:
+    """把「事实」参数（一行 JSON 数组字符串）解析成账本条目。
+
+    0.9.0-beta C 项（裁定 ④）：事实抽取从"拍板时"挪到"提案时"。
+    **解析失败绝不废掉候选卡**——那只是"这次没抽到事实"，卡照出、照落。
+    """
+    raw_facts = str(raw or "").strip()
+    if not raw_facts:
+        return []
+    entries: list[dict] = []
+    try:
+        from . import facts_ledger as _fl
+        for e in _fl.parse_entries(raw_facts):
+            e = dict(e)
+            e["状态"] = "确认"      # 拍板语义：这张卡被确认时它就是"确认"级事实
+            got = _fl.normalize_entry(e, source="提案抽取")
+            if got:
+                entries.append(got)
+    except Exception as _e:      # noqa: BLE001
+        print(f"[提设定·事实] 解析失败,本卡按无事实处理：{type(_e).__name__}: {_e}",
+              file=__import__("sys").stderr, flush=True)
+        return []
+    return entries
+
+
+def _handle_tishe(root: Path, 落点: str = "", 内容: str = "", 事实: str = "") -> dict:
     """产候选卡载荷(不写盘):校验落点/内容非空+落点存在,返回 {"slot", "content", "before"} 供
     run_tool 组装 proposal。落点不存在则抛 ValueError(LLM 自纠,不等 confirm 才炸)。
     before=落点当前 preview(现扫 stage_slots 取),confirm 落盘前会用快照守卫比对,
@@ -153,6 +245,7 @@ def _handle_tishe(root: Path, 落点: str = "", 内容: str = "") -> dict:
         raise ValueError("提设定缺少「落点」参数(格式:容器#键,如 外置大脑/设定集/00-立项.md#题材)。")
     if not content:
         raise ValueError("提设定缺少「内容」参数。")
+    entries = _parse_fact_entries(事实)     # 先算好：新项与既有槽两个返回口都要带上它
     before = ""
     found_slot = None
     for spec in journey.STAGES:
@@ -176,7 +269,8 @@ def _handle_tishe(root: Path, 落点: str = "", 内容: str = "") -> dict:
         else:
             new_why = ""
         if plan is not None:
-            return {"slot": slot, "content": content, "before": "", "new": plan}
+            return {"slot": slot, "content": content, "before": "", "new": plan,
+                    "事实": entries}
         # 真跑实测:模型会自己编键名(如 `#金手指·三秒逆时`),只说"去看地基"它还会接着猜。
         # 这里把它写的那份容器文件里**真实存在的键**直接摆出来,一次纠正到位。
         hint = ""
@@ -196,7 +290,7 @@ def _handle_tishe(root: Path, 落点: str = "", 内容: str = "") -> dict:
             f"落点不存在:「{slot}」。{new_why} {hint}"
             f" 想做一件地基里没有的新项,就写 "
             f"`{paths.SET_CUSTOM_DIR_REL}/名字.md#小节名`:作者拍板后会自动新建。")
-    return {"slot": slot, "content": content, "before": before}
+    return {"slot": slot, "content": content, "before": before, "事实": entries}
 
 
 def _handle_xuegaifa(root: Path, 角色: str = "", *, backend=None) -> dict:
@@ -531,11 +625,197 @@ def _handle_qu_gao(root: Path, 地址: str = "", *, backend=None) -> dict:
     ocr_extra = str(ev.get("画面文字") or "")
     if ocr_extra:
         text += chr(10) + "【画面文字】" + chr(10) + ocr_extra[:2000]
+    # ③ 初稿落盘（0.9.0-beta G-2 / 裁定 ⑥）。只在**书房**做：初稿是知识顾问的私人工作区，
+    # 书内（领航员/设定师）取稿是为了当场用材料，不该在知识库里留一份草稿。
+    # 顺序讲究：**先**把帧图装进 payload（上面已做完）**再**清大文件——反过来图就被删了。
+    try:
+        from . import action_gate as _ag
+        if _ag.started() and _ag.current()["via"] == "书房":
+            from .study import draft as _draft
+            import re as _re2
+            m_bv = _re2.search(r"(BV[0-9A-Za-z]{10})", addr) or \
+                _re2.search(r"(BV[0-9A-Za-z]{10})", json.dumps(ev, ensure_ascii=False))
+            _bv = m_bv.group(1) if m_bv else ""
+            _title = str(ev.get("标题") or ev.get("title") or "").strip() or "取稿笔记"
+            _p = _draft.save_draft(bv=_bv, title=_title, source=addr,
+                                   transcript=body, ocr=ocr_extra,
+                                   status=_draft.STATUS_DONE)
+            _cl = _draft.clean_media(_p)
+            text += chr(10) + f"（初稿已存：{_p.name}" + (
+                f"；清了 {len(_cl.get('删了') or [])} 个大文件）" if _cl.get("ok") else
+                f"；大文件先留着：{_cl.get('reason')}）")
+    except Exception as _de:      # noqa: BLE001 - 初稿层坏了不许把取稿结果吞掉
+        text += chr(10) + f"（初稿没存成：{type(_de).__name__}）"
     out = {"t": "result", "text": text}
     if payload_imgs:
         out["images"] = payload_imgs
     return out
 
+
+def _points_from_transcript(transcript: str, backend) -> tuple[str, str]:
+    """按干净转写重提炼「要点」（0.9.0-beta T10，作者 2026-11-22 裁定）。
+
+    只在「修初稿」的 `重提炼要点` 被显式打开时调一次模型。返回值 = `(要点正文, 说明)`；
+    要点正文为空串表示没提炼成（调用方回退到原稿要点，卡照出）。
+
+    **三条刻意**：
+    1. 转写必须截断（真机上一条视频能到 1 万字以上，整段塞进 prompt 会白烧钱）——
+       截了就在说明里如实告诉作者只喂了前多少字，不许悄悄截；
+    2. 任何异常都收敛成"没提炼成"，**绝不抛**：这张卡的价值是修复正文，要点是加分项；
+    3. 输出只保留要点行、剥掉模型爱加的客套与 `## 要点` 标题。
+    """
+    if backend is None or not str(transcript or "").strip():
+        return "", ""
+    budget = _POINTS_INPUT_CHARS
+    raw = str(transcript)
+    truncated = len(raw) > budget
+    fed = raw[:budget]
+    try:
+        got = _backend_complete(
+            backend, _POINTS_SYSTEM,
+            "## 干净转写\n" + fed + "\n\n## 你的输出（要点，一条一行）",
+            max_chars=_POINTS_MAX_CHARS)
+    except Exception as exc:      # noqa: BLE001 - 没提炼成不该废掉整张卡
+        return "", f"这次没重提炼成（{type(exc).__name__}: {exc}），要点仍是原稿那几句。"
+    lines = []
+    for line in str(got or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):        # 模型爱加 `## 要点`
+            continue
+        if s.startswith(("- ", "* ", "• ", "· ")):
+            s = s[1:].strip() if s[:2] in ("- ", "* ", "• ") else s[1:].strip()
+        s = s.lstrip("-*•· ").strip()
+        if s:
+            lines.append("- " + s)
+    if not lines:
+        return "", "这次没重提炼成（模型没给出要点），要点仍是原稿那几句。"
+    # 说明里如实交代截断（不截就不提），别让作者以为整份转写都喂进去了。
+    if truncated:
+        return "\n".join(lines), (f"要点已按干净转写重提炼，只喂了前 {budget} 字"
+                                  f"（转写共 {len(raw)} 字）。")
+    return "\n".join(lines), "要点已按干净转写重提炼。"
+
+
+def _handle_xiuchugao(root: Path, BV号: str = "", 重提炼要点: str = "",
+                      backend=None) -> dict:
+    """修初稿（知识顾问专属 · 2026-11-17）：把被乱码毁掉的初稿按缓存重出一份**新文件**。
+
+    根因（2026-11-17 实测）：取稿时 Loom 把 `bv.py` 的 stdout 按 UTF-8 硬解，而中文
+    Windows 上子进程写的是 cp936 → 稿子里的字符当场丢失（不可逆）。但 `bv.py` 自己写
+    缓存文件用的是 UTF-8，所以**缓存里那份转写没脏**——这就是"能重出、不能重编"的依据。
+
+    五条刻意的硬约束：
+    ① **不联网、默认不调模型**：只读缓存里已有的文件；缓存没有就如实说，不许偷偷去 B 站重取。
+       唯一例外是作者显式要「重提炼要点」（`重提炼要点` 给真值）——那时才按干净转写调一次，
+       只为重写要点，而且失败也不影响卡本身（0.9.0-beta T10，作者 2026-11-22 裁定）。
+    ② **不写盘**：只出候选卡（`slot`/`content`/`before`），作者在卡上点「落库」才落。
+       工具自己去改一份已存在的稿子，是最不该绕过作者点头的动作。
+    ③ **落盘时保留乱码原件**：`before` 就是那份乱码原稿的全文，确认端点把它留一份到
+       `乱码原件/` 下，只增不减——修复不丢证据。
+    ④ 「要点」那一节默认沿用原稿（那是它自己写的话），不重新编；原稿要点里也有坏字符时如实说，
+       并提示"要重提炼得重读干净转写"。
+    ⑤ `重提炼要点` 真值 → 调一次模型按干净转写重写要点；成功后 front-matter 记 `要点: 重提炼`，
+       失败的卡照出、要点回退原稿、说明里讲清没重提炼成。
+
+    跑的是 C 案（作者 2026-11-17 拍板）：工具只出卡，落库是作者的点。
+    """
+    import re as _re
+    from .study import draft as _d
+
+    m = _re.search(r"(BV[0-9A-Za-z]{10})", str(BV号 or ""))
+    code = m.group(1) if m else ""
+    if not code:
+        return {"t": "result", "text": "修初稿要给 BV 号（整条链接也行）。"}
+
+    droot = Path(root) / _d.DRAFT_DIRNAME
+    orig = None
+    if droot.is_dir():
+        for p in sorted(droot.glob("*.md")):
+            if p.stem.startswith(code):
+                orig = p
+                break
+    if orig is None:
+        return {"t": "result", "text": f"初稿目录里没有 {code} 这条（修不了不存在的东西）。"}
+
+    raw = orig.read_text(encoding="utf-8", errors="replace")
+    bad = _d.bad_chars(raw)
+    if bad == 0:
+        return {"t": "result", "text": f"{orig.name} 没被乱码毁（0 处坏字符），不用修。"}
+
+    parts = _d.cached_clean_parts(code)
+    if not parts.get("ok"):
+        return {"t": "result", "text": f"原稿有 {bad} 处坏字符，但{parts.get('reason') or '读不到缓存'}——"
+                                       "这条只能重新取稿才能补，重新取稿要作者点头（一次外发）。"}
+    transcript = str(parts.get("转写") or "")
+    if not transcript:
+        return {"t": "result", "text": f"原稿有 {bad} 处坏字符；缓存工作目录在，但里面没有可读的干净转写"
+                                       f"（{parts.get('工作目录')}）。只能重新取稿，那要作者点头。"}
+
+    title = orig.stem[len(code):].strip() or "取稿笔记"
+    # 0.9.0-beta T8：`title` 是从 `orig.stem` 剥掉 BV 号得来的，`.stem` 已经去过后缀，
+    # 所以正常不会带 `.md`；这里再防御一次，免得出现 `….md.md`。
+    if title.lower().endswith(".md"):
+        title = title[:-3].strip() or "取稿笔记"
+    source = _d.meta_of(orig).get("来源") or f"https://www.bilibili.com/video/{code}"
+    points = _d.section_of(orig, "要点")
+    points_bad = _d.bad_chars(points)
+
+    ocr_raw = _d.section_of(orig, "抽帧 OCR")
+    if _d.bad_chars(ocr_raw):
+        cached_ocr = parts.get("画面文字") or []
+        ocr = "\n".join(cached_ocr)
+        ocr_note = ("画面文字按缓存重出（缓存存的是帧哈希→文字，时间标注对不回来）"
+                    if ocr else "画面文字没保住（缓存里那份是坏的/没有）")
+    else:
+        ocr = ocr_raw
+        ocr_note = "画面文字沿用原稿（那一段本来就没坏）"
+
+    content = _d.render(bv=code, title=title, source=source, transcript=transcript,
+                        ocr=ocr, points=points, status=_d.STATUS_DONE,
+                        extra_meta=("修复: 是", f"原件: {orig.name}"))
+
+    # T10 分支：作者显式要「重提炼要点」才走模型。默认这条不触发——
+    # `test_修初稿不调模型` 钉的就是"默认一个调用都不发"。
+    want_points = _truthy(重提炼要点)
+    points_note = ""
+    extra = ["修复: 是", f"原件: {orig.name}"]
+    if want_points:
+        new_points, points_note = _points_from_transcript(transcript, backend)
+        if new_points:
+            points = new_points
+            extra.append("要点: 重提炼")
+            content = _d.render(bv=code, title=title, source=source, transcript=transcript,
+                                ocr=ocr, points=points, status=_d.STATUS_DONE,
+                                extra_meta=tuple(extra))
+
+    # 出候选卡：`slot` 是书房确认链认的第三格（知识顾问初稿/<BV> <标题>），
+    # `content` 是重出的修复稿全文。
+    #
+    # 刻意**不带** `before`：修初稿要覆盖的就是同名那份文件，确认端点落盘时直接读盘上
+    # 现存的那一份、留一份到 `乱码原件/` 下再写——比把整份乱码稿塞进事件、再随 jsonl
+    # 存一遍要省得多，也不会让事件流被 300 行乱码撑爆。
+    #
+    # 同样刻意：这张卡**不跑自检**（`_agent_review` 的活是"删掉对作者说的话"），
+    # 而正文是逐字转写——让质检去 CUT 一句，等于从证据里删掉一句话。REGISTRY 里
+    # `review=False` 就是这道闸。
+    return {
+        # 0.9.0-beta T8：与「落笔记」「提教材」统一带 `.md`。`normalize_slot` 会补后缀，
+        # 所以功能上不补也不落错；但卡上给作者看的落点文字少个后缀，他会以为初稿那格
+        # 是"目录"不是"文件"，而任何不经过归一化的消费方（直接读 ev.slot 做展示/拼路径）
+        # 拿到的形状就跟别家不一样了。
+        "slot": f"{_d.DRAFT_DIRNAME}/{code} {title}.md",
+        "content": content,
+        "原件名": orig.name,
+        "坏字符": bad,
+        "说明": (f"原稿有 {bad} 处坏字符（不可逆）；缓存转写 {len(transcript)} 字"
+                f"（来自 {parts.get('转写来源') or '缓存'}）。{ocr_note}"
+                + (points_note if want_points else
+                   (f"要点沿用原稿（其中 {points_bad} 处坏字符，要重提炼得重读干净转写）。"
+                    if points_bad else "要点沿用原稿。"))
+                + "落库前你那份乱码原稿会被留一份在「乱码原件」下，不会丢。"),
+    }
 
 
 def _handle_kan_dangan(root: Path, 档案: str = "") -> str:
@@ -706,13 +986,24 @@ def _handle_sou_shufang(root: Path, 查询: str = "") -> str:
     """「搜书房」：在全部教材/素材里搜一次（字面+语义），返回节选。
 
     原是知识顾问旧工具面（study/tools.search_books），现在任何智库角色都能叫：写作时查教材
-    本来就是设定师/大纲师/战斗设计师等的职责。一次调用只搜一次。"""
+    本来就是设定师/大纲师/战斗设计师等的职责。一次调用只搜一次。
+
+    **初稿的角色门**（0.9.0-beta 裁定 ⑥）：只有询问人是「知识顾问」时才把初稿算进来。
+    默认（`current_asker()` 为空 —— CLI/脚本/没有轮上下文）**一律搜不到初稿**：
+    安全的默认是"搜不到"，因为初稿可能当场就被作者否掉了，不能当写作依据。
+    """
     from .study import ask as _ask
     q = str(查询 or "").strip()
     if not q:
         return "搜书房要一个查询词。"
+    include_draft = False
     try:
-        got = _ask.search(q, top_k=6)
+        from . import collab
+        include_draft = collab.current_asker().strip() == "知识顾问"
+    except Exception:      # noqa: BLE001 - 判不出身份就当没有权限
+        include_draft = False
+    try:
+        got = _ask.search(q, top_k=6, include_draft=include_draft)
     except Exception as e:
         return f"搜书房失败:{e}"
     # W1 修复 #7：底层 search 的返回形状是 {节选,统计}（无 ok 键）——判 `ok`
@@ -724,45 +1015,90 @@ def _handle_sou_shufang(root: Path, 查询: str = "") -> str:
     if not hits:
         return "书房里没搜到相关内容。可以换个说法。"
     how = "字面+语义" if (got.get("统计") or {}).get("语义") else "字面"
+    _n_draft = int((got.get("统计") or {}).get("初稿") or 0)
     out = [f"搜到 {len(hits)} 段（{how}）："]
+    if include_draft:
+        # 说清"这次带了初稿"：不然知识顾问会以为初稿已经进了全局索引，
+        # 换个角色一搜搜不到时又以为是 bug。
+        out.append(f"（这次也搜了知识顾问初稿：{_n_draft} 段候选）")
     for i, e in enumerate(hits, 1):
         out.append(f"[{i}] 《{e.get('卷', '')}》{e.get('节', '')}")
         out.append(str(e.get("正文", ""))[:300])
     return chr(10).join(out)
 
 
-def _handle_luo_biji(root: Path, 标题: str = "", 稿子: str = "") -> str:
-    """「落笔记」：把一份稿子整理成笔记落进个人图书馆（素材层）。
+def _handle_luo_biji(root: Path, 标题: str = "", 稿子: str = "", *, backend=None) -> dict:
+    """「落笔记」：把一份稿子整理成笔记，产出一张**候选卡**（0.9.0-beta G-4）。
 
-    知识顾问提示词里的第三职责（他说"这条留下"才调）。真实实现一直走
-    /api/study/material 端点（作者在界面上点），Agent 侧一直缺这把工具——
-    _ROLE_TOOLS 列了名字、REGISTRY 却没有，模型被静默吞掉调用。这里补上：
-    同一次模型调用（material.ingest ③理解→④沉淀），落点 知识库/素材/<科目>/。
-    只写素材层，不碰教材/语料库/书的目录。
-    W1 修复 #9：注册从 mutates=True 改为 **False**。理由（以 run_tool 的消费
-    逻辑为准）：mutates=True 的分支组装的是 **proposal 候选卡事件**（t=proposal，
-    等作者拍板才落盘），而落笔记在 handler 内部**已经落盘**、没有拍板环节——
-    把它注册成 mutates 属语义错位，还要求 handler 返回 dict 载荷（原返 str
-    在 `**result` 处 TypeError，造成"笔记已落盘、事件组装却崩"的成功后崩溃）。
-    改 False 后返回 str → {"t":"result","text":…}，与事件组装契约对齐。
+    **为什么从"直接落盘"改成"出卡"**：卡片的语义就是"作者点了才落盘"。原来的实现
+    在 handler 内部就把文件写了、还顺手调了一次模型（`material.ingest` 把"理解"和"写盘"
+    焊在一起），于是「落笔记」既没有拍板环节、也没法复用候选卡那一套 UI/审计。
+
+    拆分口径（设计 §4.7-G4）：
+    - **提案时**：`material.organize` 只做"理解"（一次模型调用），返回整理好的正文，**不写盘**；
+      本函数把它包成载荷 `{"slot","content"}`，由 `run_tool` 组装成 `t="proposal"`。
+    - **确认时**：走书房确认端点 → `material.save_note`（纯写盘、零模型调用、重名不覆盖）。
+
+    历史（W1 修复 #9）曾把它从 `mutates=True` 改成 `False`，理由是"handler 已落盘还要求返回
+    dict，会在 `**result` 处 TypeError"。那个理由在今天不成立了：**handler 现在不落盘**，
+    返回的正是候选卡载荷。也就是说 G-4 是把 #9 的前提整个换掉，不是把它推翻后不管它。
     """
     title = str(标题 or "").strip()
     text = str(稿子 or "").strip()
     if not title or not text:
-        return "落笔记要给标题和稿子。稿子就是取回来的字幕/转写全文。"
-    from .study.material import MAX_TEXT_CHARS, ingest, save_note
-    if len(text) > MAX_TEXT_CHARS:
-        return "稿子太长（>%d 字），请先分段落笔记。" % MAX_TEXT_CHARS
-    # 同步调用 material 的两步：此处 backend 缺省时 ingest 自己取书房配置。
-    # ingest 是事件驱动的（emit 回调），这里收完 done/error 转成工具结果文本。
+        raise ValueError("落笔记要给标题和稿子。稿子就是取回来的字幕/转写全文。")
+    from .study import material as _mat
+    if len(text) > _mat.MAX_TEXT_CHARS:
+        raise ValueError("稿子太长（>%d 字），请先分段落笔记。" % _mat.MAX_TEXT_CHARS)
     state: dict = {}
-    ingest(title, text, lambda ev: state.update(ev, _final=ev.get("t") in ("done", "error")))
-    if state.get("t") == "error":
-        raise ValueError("落笔记没成：" + str(state.get("text") or state.get("code")))
-    if state.get("t") == "done":
-        return "落好了：《%s》(%s 字) → %s" % (state.get("标题") or title,
-                                          state.get("字数"), state.get("路径"))
-    raise ValueError("落笔记流程意外结束（没收到结果事件），请重试或从界面上落。")
+
+    def _collect(ev: dict) -> None:
+        state.update(ev, _final=ev.get("t") in ("done", "error"))
+
+    note = _mat.organize(title, text, _collect, backend=backend)
+    if not note:
+        raise ValueError("落笔记没成：" + str(state.get("text") or state.get("code") or "没拿到内容"))
+    safe_title = _mat._safe_name(title)
+    return {"slot": "素材/%s/%s.md" % (_mat._safe_name(_mat.DEFAULT_SUBJECT), safe_title),
+            "content": note}
+
+def _handle_ti_jiaocai(root: Path, 落点: str = "", 内容: str = "") -> dict:
+    """「提教材」（0.9.0-beta G-3a，**只在书房**）：出一张候选卡，**不写盘**。
+
+    为什么不复用「提设定」：书房里模型误用「提设定」会产出一张**不在 教材/素材 之下**、
+    书根确认链又不认的卡（`slots.plan_new_slot` 只校验路径前缀，不校验 root 是不是书，
+    所以它真能"成功"——这才是要防的地方）。两把工具、两个确认链，各自的落点范围钉死。
+
+    落点两种：`教材/<科目>/<册名>.md`（新册，正文=内容概要）或 `素材/<科目>/<标题>.md`
+    （走 material 管线）。只给 `科目/名字` 时默认挂 `教材/`（作者最常要的是教材）。
+    """
+    slot = str(落点 or "").strip().replace("\\", "/")
+    content = str(内容 or "").strip()
+    if not content:
+        raise ValueError("「提教材」要给内容（这一册的正文概要 / 这份素材整理后的正文）。")
+    if not slot:
+        raise ValueError("「提教材」要写落点：`教材/<科目>/<册名>` 或 `素材/<科目>/<标题>`。")
+    if re.match(r"^[A-Za-z]:", slot) or slot.startswith("/"):
+        raise ValueError(f"落点必须是知识库内的相对路径，不能是绝对路径：{slot}")
+    parts = [p for p in slot.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"落点里不能有「..」：{slot}")
+    slot = "/".join(parts)
+    if not (slot.startswith("教材/") or slot.startswith("素材/")):
+        slot = "教材/" + slot
+    if not slot.endswith(".md"):
+        slot = slot + ".md"
+    if len(slot.split("/")) < 3:
+        raise ValueError(f"落点要带科目：`教材/<科目>/<册名>.md`，收到的是 {slot}")
+    # 出卡与确认**共用同一份归一化**（核心运行只读复核建议①）：两处各写一套，
+    # 迟早改一边漏一边。`normalize_slot` 是唯一真相，这里只负责补前缀/后缀这些宽松的那半步。
+    from .study import proposal as _proposal
+    ok = _proposal.normalize_slot(slot)
+    if ok is None:
+        raise ValueError(f"落点不合法：{slot}（应为 `教材/<科目>/<册名>.md` 或 `素材/…`）")
+    slot = ok[0]
+    return {"slot": slot, "content": content}
+
 
 REGISTRY: dict[str, ToolSpec] = {
     "读文件": ToolSpec(
@@ -779,8 +1115,10 @@ REGISTRY: dict[str, ToolSpec] = {
     "问同事": ToolSpec(
         name="问同事", params=("角色", "问题"),
         desc="向另一位角色问一句专业意见(如向情绪节奏设计师问节奏、向战斗设计师问打斗)。"
-             "一次询问 = 一次模型调用,每轮最多 2 次;只在真卡住时用,拿到意见自己判断要不要采纳。",
+             "一次询问 = 一次模型调用,每轮最多 2 次;只在真卡住时用,拿到意见自己判断要不要采纳。"
+             "**只能问人设里「顺手同事」列出的那几位**,问别人会直接被拒(不花调用)。",
         handler=_handle_wen_tongshi, mutates=False,
+        roles=_CONSULT_ROLES,
     ),
     "学改法": ToolSpec(
         name="学改法", params=("角色",),
@@ -790,7 +1128,9 @@ REGISTRY: dict[str, ToolSpec] = {
         handler=_handle_xuegaifa, mutates=True,
     ),
     "提设定": ToolSpec(
-        name="提设定", params=("落点", "内容"),
+        # 0.9.0-beta 裁定 ④：`事实` 是**可选**参数（可选 = 不进 schema 的 required）
+        name="提设定", params=("落点", "内容", "事实"),
+        optional=("事实",),
         desc="产出候选卡(proposal),不写盘;作者拍板确认才落盘。"
              "落点有两种写法:①地基里现成的槽(用「看地基」拿到的完整 ID);"
              "②**新项**——地基卡里没有的东西也能记:"
@@ -798,7 +1138,10 @@ REGISTRY: dict[str, ToolSpec] = {
              "已存在的设定文件想加一节,写 `该文件路径#新小节名`。"
              "新项同样只出候选卡,作者拍板后才落盘。"
              "**「内容」里只放要进设定集的原文**;要说给作者听的话(建议、要不要、下一步)"
-             "请放在最后另起一段——我会把它当附言显示,不会写进设定。",
+             "请放在最后另起一段——我会把它当附言显示,不会写进设定。"
+             "**内容里的实体事实要同时列进「事实」（一行 JSON 数组）**:"
+             '形如 [{"实体":"逆息","属性":"代价","取值":"折损三年寿元"}];'
+             "没抽到就不填,不要瞎编。",
         handler=_handle_tishe, mutates=True,
     ),
     "查知识": ToolSpec(
@@ -847,12 +1190,39 @@ REGISTRY: dict[str, ToolSpec] = {
     ),
  "搜书房": ToolSpec(
     name="搜书房", params=("查询",),
-    desc="在全部教材/素材里搜一次（字面+语义），返回几段节选。写作时查教材先例、查世界观依据都用这把。一次调用只搜一次。",
+    desc="在全部教材/素材里搜一次（字面+语义），返回几段节选。写作时查教材先例、查世界观依据都用这把。一次调用只搜一次。初稿库只有知识顾问能搜到。",
     handler=_handle_sou_shufang, mutates=False,
+    ), "提教材": ToolSpec(
+    # 0.9.0-beta G-3a：书房专用的出卡工具。`roles` 是**全局**的——书内的知识顾问也会在
+    # schema 里看到它，所以 run_tool 里还有一道"via 必须是书房"的反向守卫（G-3a-2 ②）。
+    name="提教材", params=("落点", "内容"),
+    desc="产出一张**教材/素材候选卡**（不写盘；作者在卡上点「落库」才落）。**只在书房用**。"
+         "落点两种写法：`教材/<科目>/<册名>.md`（新册，正文=内容概要）或 "
+         "`素材/<科目>/<标题>.md`（走素材管线）；只写「科目/名字」时默认挂 `教材/`。"
+         "「内容」只放要进教材/素材的正文（概要或整理后的正文），"
+         "要说给作者听的话另起一段——会当附言显示，不进正文。",
+    handler=_handle_ti_jiaocai, mutates=True, roles=("知识顾问",),
     ), "落笔记": ToolSpec(
     name="落笔记", params=("标题", "稿子"),
-    desc="把一份稿子（字幕/转写全文）整理成笔记落进个人图书馆。**会调模型（花一次钱）**：作者明确说「这条留下」「落成笔记」时才调。只写素材层，重名不覆盖。落盘即时生效（无拍板环节）。",
-    handler=_handle_luo_biji, mutates=False,
+    desc="把一份稿子（字幕/转写全文）整理成笔记，产出一张**素材候选卡**（不写盘；作者点「落库」才落）。"
+         "**会调模型（花一次钱）**：作者明确说「这条留下」「落成笔记」时才调。"
+         "只落素材层（`素材/<科目>/<标题>`），重名加后缀不覆盖。",
+    handler=_handle_luo_biji, mutates=True,
+    ), "修初稿": ToolSpec(
+    # 2026-11-17：知识顾问专属，只给书房那一侧用（书内的角色不该看到它）。
+    # desc 里**不写任何高危动作**：不联网、默认不调模型、不写盘，作者在卡上点「落库」才落。
+    # 2026-11-22 T10：作者裁定「要点要能按干净转写重新提炼」→ 加可选开关 `重提炼要点`。
+    # desc 必须如实写这个例外，否则模型会以为这条工具永远不花钱。
+    name="修初稿", params=("BV号", "重提炼要点"), optional=("重提炼要点",),
+    desc="把一份被乱码毁掉的初稿**按缓存重出**成干净的正文，产出一张候选卡（作者点「落库」才落）。"
+         "**不联网、默认不调模型**；只有你要求「重提炼要点」时，才按干净转写调一次模型重写要点。"
+         "一个字节都不写盘：只读取稿缓存里已有的转写与画面文字；"
+         "缓存里没有就如实说，不会偷偷去 B 站重取。"
+         "「要点」默认沿用原稿原有的话，不重新编。"
+         "落库时那份乱码原稿会先留一份在「乱码原件」下。**只在书房用**。",
+    handler=_handle_xiuchugao, mutates=True, roles=("知识顾问",), review=False,
+    # 正文是逐字转写，不吃「截对白行 / 剥尾部落话」那两道机械清理（它们会砍掉作者的原话）。
+    setting_body=False,
     ), "蒸馏": ToolSpec(
     name="蒸馏", params=("标题", "文本", "来源"),
     desc="把一份文本蒸成三层语料档案（原文/蒸馏原稿/写手参考），落进语料库。**会调模型（花一次钱）**：作者明确要求蒸馏时才调。批量任务=逐份调用，每份一调。",
@@ -875,23 +1245,40 @@ def visible_tools(role: str = "") -> dict[str, ToolSpec]:
 # 这里收口成两个纯函数:输入 [(中文名, 参数元组, 描述, ASCII名)],输出统一形状。
 # 两个域的 spec 形状不同(ToolSpec dataclass vs dict),由调用方先归一成四元组。
 
-def schema_of(specs: list[tuple[str, tuple, str, str]]) -> list[dict]:
-    """四元组列表 → OpenAI tools schema。specs 元素 = (中文名, params, desc, ascii名)。"""
+def schema_of(specs: list) -> list[dict]:
+    """四元组/五元组列表 → OpenAI tools schema。
+
+    元素 = `(中文名, params, desc, ascii名)` 或 `(中文名, params, desc, ascii名, optional)`。
+    **四元组照旧全部必填**（`study/tools.py`、`study/ask.py` 两处老调用方还在用它）；
+    五元组里 `optional` 里的参数进 `properties` 但不进 `required`（0.9.0-beta 裁定 ④）。
+    """
     out = []
-    for name, params, desc, ascii_name in specs:
+    for item in specs:
+        optional: tuple = ()
+        if len(item) == 5:
+            name, params, desc, ascii_name, optional = item
+        else:
+            name, params, desc, ascii_name = item
         ps = list(params or ())
+        opt = set(optional or ())
         out.append({"type": "function", "function": {
             "name": ascii_name or name,
             "description": desc,
             "parameters": {"type": "object",
                            "properties": {p: {"type": "string"} for p in ps},
-                           "required": ps}}})
+                           "required": [p for p in ps if p not in opt]}}})
     return out
 
 
 def contract_of(specs: list[tuple[str, tuple, str, str]], *, header: str,
                 footer: str = "") -> str:
-    """四元组列表 → 契约文本。header/footer 由调用方定(协议外壳不同:英文 TOOL 块 vs 中文「用:」行)。"""
+    """四元组列表 → 契约文本。header/footer 由调用方定(协议外壳不同:英文 TOOL 块 vs 中文「用:」行)。
+
+    契约就是**四元组**（0.9.0-beta T12：曾想让它兼吃五元组，但那会动到 `study/tools.py:195`
+    与 `agent_chat.render_contract` 两侧的输出形状，收益不抵风险——所以保持原样）。
+    需要"文本里标出可选参数"的地方（书房的文本协议回落路径），
+    由调用方自己把参数名包成 `[名]` 后再交进来，见 `study/ask.py::partner_tools_contract`。
+    """
     lines = [header]
     for name, params, desc, _ascii in specs:
         tail = ("(" + "、".join(params) + ")") if params else ""
@@ -901,17 +1288,23 @@ def contract_of(specs: list[tuple[str, tuple, str, str]], *, header: str,
     return chr(10).join(lines)
 
 
-def registry_specs(role: str = "", *, locked_slot: str = "") -> list[tuple[str, tuple, str, str]]:
-    """REGISTRY(按角色过滤) → 四元组列表。locked_slot 非空时「提设定」收成单参(丁方案:落点不进模型)。"""
+def registry_specs(role: str = "", *, locked_slot: str = "") -> list[tuple]:
+    """REGISTRY(按角色过滤) → **五元组**列表 `(中文名, params, desc, ascii名, optional)`。
+
+    locked_slot 非空时「提设定」收成单参（丁方案：落点不进模型），但 **`事实` 必须保留**——
+    它是可选参数，跟落点无关；早期版本在这里把参数整个换成 ["内容"]，会连 `事实` 一起吃掉。
+    """
     from .agent_chat import _TOOL_ASCII as _ASCII   # ASCII 映射单一真相在 agent_chat
     out = []
     for spec in visible_tools(role).values():
         params = list(spec.params or ())
+        optional = list(spec.optional or ())
         desc = spec.desc
         if spec.name == "提设定" and locked_slot:
-            params = ["内容"]
+            params = ["内容"] + [p for p in params if p in optional]
             desc = "提交一条设定候选。**写入位置已由会话锁定，你不需要也不能指定落点**，只给内容。"
-        out.append((spec.name, tuple(params), desc, _ASCII.get(spec.name, spec.name)))
+        out.append((spec.name, tuple(params), desc, _ASCII.get(spec.name, spec.name),
+                    tuple(optional)))
     return out
 
 
@@ -1123,9 +1516,55 @@ def _agent_review(content: str, backend) -> tuple[str, str]:
     return kept, f"自检:从「{snippet[:20]}」起那段不是设定正文,已截掉(其余一个字没动)。"
 
 
+def split_side(ev: dict) -> tuple[dict, list[dict]]:
+    """把 `_side`（工具产生的**副作用事件**）从结果里摘出来：(不含 `_side` 的副本, 副作用列表)。
+
+    为什么必须有这一步：`run_tool` 保持"不落盘"这条老纪律，但门槛/自检要落 `gate`/`review` 事件，
+    于是把它们挂在结果 dict 的 `_side` 上带回给调用方。而 `partner._persist` / `agent_chat._emit`
+    会把**整个 dict** 写进 jsonl —— 连 `_side` 一起写就等于 §5 事件白名单失效。
+    所以三条通道统一按这个顺序做：**先 split_side → 落主事件 → 再逐条落 side**。
+
+    非 dict / 没有 `_side` 时原样返回（`side` 为空），老调用方一个字不用改。
+    """
+    if not isinstance(ev, dict) or "_side" not in ev:
+        return ev, []
+    body = {k: v for k, v in ev.items() if k != "_side"}
+    raw = ev.get("_side")
+    side = [s for s in raw if isinstance(s, dict)] if isinstance(raw, list) else []
+    return body, side
+
+
+def _gate_tishe(root: Path, ts: str = "") -> tuple[dict, dict | None]:
+    """商讨门槛（裁定 ①，§4.5-2）：出卡前判一次。返回 `(判定, gate 事件或 None)`。
+
+    **只拦「提设定」**——它是两条对话通道（领航员/智库）共用的出卡口。书房的「提教材」不走这里
+    （书房一次提问就是一轮，没有"未达门槛"这回事；而且书房落点在 `教材/`，确认链也不是书根那条）。
+    """
+    from . import action_gate, proposal_review
+    ctx = action_gate.current()
+    role = ctx["role"]
+    via = ctx["via"]
+    mode = ctx["mode"]
+    need = action_gate.min_rounds(mode)
+    try:
+        done = action_gate.author_rounds(root, role, via)
+        advised_any = action_gate.advised_in_segment(action_gate.turn_events(root, role))
+    except Exception:      # noqa: BLE001 - 事件读不出来就当第一次谈，不把这一轮堵死
+        done, advised_any = 0, False
+    d = action_gate.decide(rounds_done=done, mode=mode, via=via, advised_any=advised_any,
+                           need=need)
+    ev = None
+    if d["kind"]:
+        ev = proposal_review.gate_event(kind=d["kind"], mode=mode, round_no=d["round"],
+                                        need=need, advised=d["advised"],
+                                        skipped_by_author=d["skipped_by_author"],
+                                        text=d["text"], ts=ts, reason=d["reason"])
+    return d, ev
+
+
 @tool_scope
 def run_tool(root: Path | str, name: str, params: dict | None, *, ts: str,
-             backend=None, body: str = "") -> dict:
+             backend=None, body: str = "", reasoning: str = "") -> dict:
     """执行一次工具调用 → 结果事件 dict(不落盘;提设定产 proposal,真正落盘走 P3 拍板通道)。
 
     id 由传入的 ts 派生(无 Date.now 依赖);同一轮内多次 mutates 调用的 ts 唯一性由调用方
@@ -1135,6 +1574,10 @@ def run_tool(root: Path | str, name: str, params: dict | None, *, ts: str,
     列表、整段设定)时,第二行起会落进 `parse_tool_blocks` 的 body。此前 run_tool 不接 body,
     于是「内容」只剩表格表头 `| 字段 | 内容 |`,实质内容全丢——真机一次就是这么丢的。
     现在:body 非空且该工具声明了「内容」参数时,把它接回「内容」。
+
+    reasoning(0.9.0-beta §4.1):本轮模型的思维链,**只在本函数内存里用**——供 P4 的商讨门槛与
+    提案自检比对,用完即弃。**绝不进 params、绝不进返回事件、绝不落盘**(T-1 扫 jsonl 兜这个)。
+    它经 `@tool_scope` 的 `**kwargs` 透传进来(那个装饰器只吃 `request_ticket`,别的关键字照传)。
     """
     root = Path(root)
     params = dict(params or {})
@@ -1150,6 +1593,48 @@ def run_tool(root: Path | str, name: str, params: dict | None, *, ts: str,
             return {"t": "result",
                     "error": f"「{name}」是{'、'.join(spec.roles)}专属的工具,你这轮用不了。"}
     note = ""
+    # 通道守卫（0.9.0-beta G-3a-2，两条，缺一个就漏）：
+    # ① 书房里用「提设定」→ 回人话、**不产卡**。`slots.plan_new_slot` 只校验路径前缀、
+    #    不要求 root 是书，所以它真能"成功"出一张既不在 教材/素材 之下、书根确认链又不认的卡。
+    # ② 「提教材」的 `roles` 是全局的（书内知识顾问也会看见它）→ 反向要求 via 必须是书房。
+    # 只在**知道轮上下文**时才判（`started()`）；直接调工具（CLI/脚本/夹具）不拦。
+    from . import action_gate as _ag_ch
+    _via = _ag_ch.current()["via"] if _ag_ch.started() else None
+    if _via == "书房" and name == "提设定":
+        return {"t": "result",
+                "text": "书房里请用「提教材」（落点是知识库的 教材/ 或 素材/）；"
+                        "「提设定」只落书内的设定集，在这里出的卡没人能确认。"}
+    if _via is not None and _via != "书房" and name == "提教材":
+        return {"t": "result",
+                "text": "「提教材」只在书房里用（落点是知识库的 教材/ 素材/）。"
+                        "书内要改设定请用「提设定」。"}
+    if _via is not None and _via != "书房" and name == "落笔记":
+        # 同一条理由的第三个入口：落笔记出的卡落点是 `素材/<科目>/`，
+        # 只有书房的确认端点认它；在书内出的卡没人能确认（书根确认链不认素材层）。
+        return {"t": "result",
+                "text": "「落笔记」只在书房里用（落点是知识库的 素材/）。"
+                        "书内要记设定请用「提设定」。"}
+    if _via is not None and _via != "书房" and name == "修初稿":
+        # 「修初稿」的 `roles` 也是全局的（书内的知识顾问同名同职）→ 反向要求 via 必须是书房。
+        # 它出的卡落点是 `知识顾问初稿/`，只有书房确认链认那一格；在书内出的卡没人能确认。
+        return {"t": "result",
+                "text": "「修初稿」只在书房里用（落点是知识库的 知识顾问初稿/）。"
+                        "书内要改稿请走书自己的流程。"}
+    # 商讨门槛（0.9.0-beta E）：**在跑 handler 之前判**——拦下的卡不该先花一次自检模型调用。
+    # 被拦时返回 result（模型据此改口去商讨），并带一条 gate 副作用事件（调用方负责落盘）。
+    side: list[dict] = []
+    if name == "提设定":
+        from . import action_gate
+        # 没有轮上下文（直接 run_tool / CLI / 书房单次试探）就没有"谈了几回"这回事：
+        # 门槛是**轮**的属性，硬套只会把工具调用挡死。两条对话通道在轮入口都调了 begin_turn。
+        if action_gate.started():
+            d, gev = _gate_tishe(root, ts)
+            if not d["allowed"]:
+                action_gate.note_denied()
+                return {"t": "result", "text": d["text"],
+                        "_side": [gev] if gev else []}
+            if gev is not None:
+                side.append(gev)
     if "内容" in spec.params and spec.setting_body:
         prev = str(params.get("内容", "") or "").strip()
         add = body.strip() if body else ""
@@ -1171,10 +1656,18 @@ def run_tool(root: Path | str, name: str, params: dict | None, *, ts: str,
         return {"t": "result", "error": f"参数不对(「{name}」需要 {spec.params}):{e}"}
     except (ValueError, FileNotFoundError, OSError) as e:
         return {"t": "result", "error": str(e)}
+    # 长活（模型调用）返回之后、组装事件之前，再核一次票据。
+    # 与 `@tool_commit` 在**写盘处**做的是同一件事，只是 0.9.0-beta G-4 之后「写盘」挪到了
+    # 确认端点，所以这道闸要挪到**出卡之后**——否则作者另起一轮后迟到的答复会变成一张
+    # 没人认领的卡（`tool_scope` 会把它翻成 `{"cancelled": True}`）。
+    from .request_turn import commit_effect as _commit_check
+    with _commit_check():
+        pass
     if spec.mutates:
         # 出卡前让 agent 自己看一眼「这张卡干净吗」。
         # 先在本地预筛(可疑才花钱),再让模型**指位置**,由代码截断 —— 只删不改(见 _agent_review)。
-        if isinstance(result, dict) and "content" in result:
+        # `spec.review=False` 的卡（「修初稿」）跳过这道：它的正文是逐字证据，删一句就是删证据。
+        if spec.review and isinstance(result, dict) and "content" in result:
             fixed, why = _agent_review(str(result.get("content") or ""), backend)
             if why:
                 result = dict(result)
@@ -1198,6 +1691,10 @@ def run_tool(root: Path | str, name: str, params: dict | None, *, ts: str,
             out.setdefault("角色", role)
         if note:
             out["note"] = note
+        # 自检还没跑（§4.4：卡先上屏、结论后到）。前端凭这个标记画"待自检"态。
+        out["review_pending"] = True
+        if side:
+            out["_side"] = list(side)
         return out
     # 2026-11-08：handler 已经按 t 信封自打包的（如「取稿」带 images）直接透传——
     # 不再二次包 {"t":"result","text":result} 把图片剥掉。仅认 {t:"result"}，

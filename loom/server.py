@@ -99,6 +99,7 @@ from .api import diagnose as diagnose_router, writing as writing_router, routes_
 from .api import importing as importing_router, style as style_router, partner as partner_router
 from .api import study as study_router, trash as trash_router, export as export_router
 from .api import agents as agents_router
+from .api import space as space_router
 app.include_router(projects_router.router)
 app.include_router(chapters_router.router)
 app.include_router(journey_router.router)
@@ -112,6 +113,7 @@ app.include_router(study_router.router)
 app.include_router(trash_router.router)
 app.include_router(export_router.router)
 app.include_router(agents_router.router)
+app.include_router(space_router.router)     # 占用页（0.9.0-beta J 项）：/api/space
 
 # ── 书房（0.8.0）───────────────────────────────────────────────────────────
 # `loom/study/` 是 0.8.0 新增的只读模块（知识库扫描 + 按册读取）。**必须挂在下面 `app.mount("/")` 之前**——

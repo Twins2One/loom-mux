@@ -50,11 +50,17 @@ def _seed_conflict(book, ent="顾明", attr="怕水", val="是", status="确认"
         source="预置")])
 
 
-def _seed_proposal(book, pid, slot, content, before=""):
-    """在伙伴流水里写一条 proposal 事件。"""
+def _seed_proposal(book, pid, slot, content, before="", facts=None):
+    """在伙伴流水里写一条 proposal 事件。
+
+    2026-11-17（0.9.0-beta 裁定 ④）：事实抽取**已挪到提案时**，所以「事实」跟着 proposal 走；
+    confirm 不再调模型。不给 `facts` = 旧卡，confirm 会写「跳过(旧卡无抽取)」。
+    """
     ev = {"t": "proposal", "id": pid, "slot": slot, "content": content}
     if before:
         ev["before"] = before
+    if facts is not None:
+        ev["事实"] = facts
     partner_store.append_event(book, ev)
 
 
@@ -82,7 +88,8 @@ def test_confirm_with_conflict_carries_fact_conflict(book, monkeypatch):
     pid = "test-pid-001"
     slot = "外置大脑/设定集/00-立项.md#主角"
     content = "顾明其实不怕水，他喜欢游泳。"
-    _seed_proposal(book, pid, slot, content)
+    _seed_proposal(book, pid, slot, content, facts=[fl.normalize_entry(
+        {"实体": "顾明", "属性": "怕水", "取值": "否", "状态": "确认"}, source="提案抽取")])
 
     # 4. 调 partner_confirm
     result = usecases.partner_confirm(book, pid, ts="2026-11-13T00:00:00")

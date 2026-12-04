@@ -55,13 +55,19 @@ def test_confirmed_or_manual_volume_then_appears_without_touching_bytes(tmp_path
 
 
 def test_frontend_empty_state_uses_server_guide_and_cache_stamp():
+    import re
+
     from loom.api._common import WEBUI_DIR
 
     app_js = (WEBUI_DIR / "app.js").read_text(encoding="utf-8")
     index = (WEBUI_DIR / "index.html").read_text(encoding="utf-8")
     assert 'const guide = (d && d["引导"])' in app_js
     assert "先找领航员或大纲师确认卷纲" in app_js
-    assert "/app.js?v=20261116f" in index
+    # 这条只判「戳存在且形状对」；**日期新不新由 test_task_recovery_night.py 的
+    # `test_缓存版本策略_戳日期不得早于文件改动` 统一把关**。
+    # 2026-11-17 改：原来在这里钉死具体日期（…20261116f），于是每次升戳都要改两处测试，
+    # 一天之内已经误红两次——同一件事只留一个把关点。
+    assert re.search(r"/app\.js\?v=\d{8}[a-z]?", index), "index.html 里 app.js 缺 ?v= 缓存戳"
 
 
 def test_missing_volume_template_fallback_is_still_empty(tmp_path, monkeypatch):

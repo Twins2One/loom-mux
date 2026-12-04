@@ -1,4 +1,5 @@
 import hashlib
+from loom import partner_context
 from loom.partner_context import assemble, env_snapshot
 
 
@@ -63,3 +64,48 @@ def test_snapshot_keeps_gate_even_with_long_idea(project):
     snap = env_snapshot(project)
     assert len(snap) <= 600   # 硬约束兜底(bug1a 后放宽到 600 容「立项已定」)
     assert "门禁" in snap or "未填" in snap or "立项" in snap   # 门禁信息没被长idea挤没
+
+
+# ── T-17 老书副本（0.9.0-beta I-1/I-2）：行为改动必须靠**代码注入**才全书生效 ────────
+def test_老书自己的领航员副本也能拿到统一抬头(project):
+    """老书书内有 `agents/领航员.md` 副本，改出厂模板碰不到它 ⇒ 抬头与称呼规矩只能靠注入。"""
+    legacy = project / "agents" / "领航员.md"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text("# 领航员\n\n你负责引导作者。提到作者时按老写法。\n\n## 说话方式\n把作者当第三人称说。\n",
+                      encoding="utf-8")
+
+    system, _user = partner_context.assemble(project, [])
+    assert partner_context.SOURCE_HEADER_MARK in system, "老书副本场景下统一抬头没注入"
+    assert "一律用「你」" in system, "称呼硬规矩没注入"
+    assert "开发者" not in system, "抬头里出现了禁用词"
+    # 幂等：拼两次不该出现两份
+    assert system.count(partner_context.SOURCE_HEADER_MARK) == 1
+
+
+def test_抬头插在人设之后(project):
+    """插在**人设之后、第一个非人设块之前**：抬头必须出现在工具契约/skills 索引之前。"""
+    system, _u = partner_context.assemble(project, [])
+    head = system.index(partner_context.SOURCE_HEADER_MARK)
+    for later in ("## Tools", "## 技能", "用:"):
+        pos = system.find(later)
+        if pos >= 0:
+            assert head < pos, f"抬头被插到了 {later} 后面"
+
+
+def test_智库通道也注入抬头(project):
+    """两条 system 拼装链各写一份会漂——所以两处都调同一个函数。这里验智库那条。"""
+    from loom import agent_chat
+    from conftest import FakeBackend
+    seen: list[str] = []
+
+    def _responder(system, user):
+        seen.append(system)
+        return "好的。"
+
+    agent_chat.run_turn(project, "设定师", "随便聊聊", FakeBackend(_responder),
+                        emit=lambda e: None, ts="t-hdr", protocol="text")
+    assert seen, "后端一次都没被调用，用例失去意义"
+    assert partner_context.SOURCE_HEADER_MARK in seen[0]
+    assert "一律用「你」" in seen[0]
+    assert "开发者" not in seen[0]
+

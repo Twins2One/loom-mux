@@ -1,8 +1,25 @@
 """用户级默认后端:连一次全局记住 + 新书继承 + key 回退(不拷进书,privacy 不变)。"""
 from __future__ import annotations
 
+import os
+
+import pytest
+
 from loom import userconf
 from loom.config import (key_available, load_config, set_provider_key, user_config_dir)
+
+
+@pytest.fixture(autouse=True)
+def _no_env_key_leak():
+    """`set_provider_key` / `load_config` 会把 key 写进**进程** os.environ（dotenv override=True），
+    测试结束不还原 ⇒ 后面的测试会拿到一把"本来没有的 key"。本模块自己收干净。
+    （2026-11-17 验收：`test_night7_interleave` 全量偏绿就是被这类漏 key 带起来的。）"""
+    before = os.environ.get("DEEPSEEK_API_KEY")
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    yield
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    if before is not None:
+        os.environ["DEEPSEEK_API_KEY"] = before
 
 
 def test_save_and_load_default_backend():

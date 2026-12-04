@@ -89,7 +89,7 @@ def test_empty_text_noop_when_history_exists(project):
     assert be.calls == []   # 模型没被调
 
 
-def test_multi_tishe_emits_multiple_proposals(project):
+def test_multi_tishe_emits_multiple_proposals(project, quiet_mode):
     # FB-B:一条消息连发多个「提设定」→ 一轮内 emit 多张 proposal(唯一 id),引子(say)在卡前
     evs, emit = _collect()
     be = ScriptedBackend([
@@ -158,7 +158,7 @@ def _turn_calls(be):
     return [c for c in be.calls if "只做删除" not in (c[0] or "")]
 
 
-def test_turn_ends_after_proposals_no_recomplete(project):
+def test_turn_ends_after_proposals_no_recomplete(project, quiet_mode):
     # 真机实测根因:提了候选卡就交给作者拍板、本轮终结,不再 re-complete——否则模型会在下一轮
     # 「二次质疑格式、重提同样的卡」,产生重复候选卡(真 DeepSeek 实测:3 张变 6 张)。
     evs, emit = _collect()
@@ -171,7 +171,7 @@ def test_turn_ends_after_proposals_no_recomplete(project):
     assert len([e for e in evs if e["t"] == "proposal"]) == 2    # 两张卡,不重复
 
 
-def test_multi_tools_capped_per_message(project):
+def test_multi_tools_capped_per_message(project, quiet_mode):
     # 一条消息里超过上限的「提设定」→ 只执行前 _MAX_TOOLS_PER_MSG 个(护栏防刷屏)。
     # 上限 2026-10-20 由作者定为 1-5(partner._MAX_TOOLS_PER_MSG),故这里给 8 块看它截到 5。
     from loom.partner import _MAX_TOOLS_PER_MSG
@@ -214,7 +214,7 @@ def test_should_cancel_stops_at_round_boundary(project):
     assert len(be.calls) == 2                     # 只跑两轮 complete,第三轮顶提前 return
 
 
-def test_提设定后紧跟对白行不被误吞导致提案失败(project):
+def test_提设定后紧跟对白行不被误吞导致提案失败(project, quiet_mode):
     """终审①伙伴通道那一半:提设定「内容」后若紧跟一行长得像「键:值」的对白(没空行分隔),
     以前 params 扫描没有白名单会把它当成一个陌生参数继续吞进去,_handle_tishe 没有 **kwargs
     兜底、直接 TypeError,提案整个失败。partner.run_turn 现在把 partner_tools.REGISTRY 的

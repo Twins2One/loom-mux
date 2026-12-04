@@ -158,27 +158,35 @@ class _NoteBackend:
         return "# 标题\n\n## 一句话\n好\n\n## 要点\n- 甲\n\n## 存疑\n无"
 
 
-def test_9_落笔记成功落盘且事件组装正常(monkeypatch, tmp_path):
-    """W1 修复 #9 后的表征转正：mutates 契约对齐后，落盘成功且事件正常组装。"""
+def test_9_落笔记出候选卡且不写盘(monkeypatch, tmp_path):
+    """0.9.0-beta G-4 之后的表征：落笔记**只出卡**，作者点了才落。
+
+    原来这条测的是"handler 内部落盘、事件还要能组装好"（W1 修复 #9 的病）。
+    G-4 把"写盘"整个挪去了确认端点，所以那条断言的前提没了——但**要求更强**：
+    现在不仅事件要组装得出来，而且**盘上一个字节都不许动**。
+    """
     import loom.backends as backends
     monkeypatch.setattr(backends, "get_backend", lambda cfg: _NoteBackend())
     from loom import partner_tools as pt
     root = Path(os.environ["LOOM_LIBRARY_ROOT"])
     out = pt.run_tool(root, "落笔记",
                       {"标题": "回归笔记甲", "稿子": "内容一二三四五六七八九十"}, ts="t1")
-    assert out.get("t") == "result"
+    assert out.get("t") == "proposal", out
     assert not out.get("error")
-    # 关键：笔记确实落盘且内容非空（原缺陷就是"落盘成功、事件组装崩"）
-    hits = list(root.rglob("*回归笔记甲*"))
-    assert hits and hits[0].is_file() and hits[0].read_text(encoding="utf-8").strip()
+    assert str(out.get("slot") or "").startswith("素材/"), out.get("slot")
+    assert str(out.get("content") or "").strip(), "卡上要有整理好的正文"
+    # 关键：提案阶段**绝不写盘**（写盘只发生在作者点「落库」之后）
+    assert not list(root.rglob("*回归笔记甲*")), "提案阶段就把笔记写下去了"
 
 
-def test_9_修复后_落笔记应返回正常结果事件(monkeypatch, tmp_path):
+def test_9_落笔记的卡带待自检标记(monkeypatch, tmp_path):
+    """卡上要带 `review_pending`（前端据此画「自检中」），且 id 可用于确认。"""
     import loom.backends as backends
     monkeypatch.setattr(backends, "get_backend", lambda cfg: _NoteBackend())
     from loom import partner_tools as pt
     root = Path(os.environ["LOOM_LIBRARY_ROOT"])
     out = pt.run_tool(root, "落笔记",
                       {"标题": "回归笔记乙", "稿子": "内容一二三四五六七八九十"}, ts="t2")
-    assert out.get("t") == "result"
-    assert "落好了" in str(out.get("text") or "")
+    assert out.get("t") == "proposal"
+    assert out.get("review_pending") is True
+    assert str(out.get("id") or "").startswith("p-")

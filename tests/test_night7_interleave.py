@@ -6,6 +6,7 @@ protocol 显式指定（native/text 各一遍）——_GateBackend 双方法都�
 """
 from __future__ import annotations
 
+import json
 import pathlib
 import threading
 
@@ -54,11 +55,20 @@ def _interleave_case(tmp_path, monkeypatch, protocol: str):
     monkeypatch.setattr(ac, "_knowledge_items", lambda root, agent: [])
     monkeypatch.setattr(ac, "collab", type("C", (), {
         "begin_turn": staticmethod(lambda role: None),
-        "instruction": staticmethod(lambda role: "")})())
-    # HTTP 层 backend 打桩（B chat 走真 HTTP 需要）
+        "instruction": staticmethod(lambda role, mode="默认": "")})())
+    # HTTP 层 backend 打桩（B chat 走真 HTTP 需要）。
+    # 2026-11-17 验收定位：只打 `_api_agents.get_backend` 会被绕过——`/api/agent/chat`
+    # 的 worker 实际走 `routes.get_backend_for(cfg, "对话")`（loom/api/agents.py:349）。
+    # 单跑时这条链上没有任何 key ⇒ `get_backend_for` 在**传参求值阶段**就抛
+    # LoomBackendError（还没填 key），B 那一轮在任务准备之前就死掉 ⇒ 快照为空。
+    # 全量里它偏绿是靠前面测试把 DEEPSEEK_API_KEY 漏进 os.environ（dotenv override=True），
+    # 于是真的发出外部请求（审查抓到一条 401）——违反「测试不得触真实后端」。
+    # 所以这里两处都要显式钉住：①打真正的接缝 routes.get_backend_for；②清掉可能漏进来的 key。
     b_backend = _GateBackend("B 的答复")
     b_backend.gate.set()  # B 正常返回
     monkeypatch.setattr(_api_agents, "get_backend", lambda cfg: b_backend)
+    monkeypatch.setattr("loom.routes.get_backend_for", lambda cfg, purpose="": b_backend)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
     events: list = []
     # ── A：真实 run_turn，闸未开=挂起 ──
@@ -88,6 +98,11 @@ def _interleave_case(tmp_path, monkeypatch, protocol: str):
     r = client.post("/api/agent/chat", json={"root": root, "role": role,
                                              "text": "整理人物卡,这是任务"})
     assert r.status_code == 200
+    # 响应体要看得见（2026-11-17 验收：这条断言就是当时"红但看不见为什么红"的缺口）
+    body = [json.loads(line) for line in r.text.splitlines() if line.strip()]
+    assert not [e for e in body if e.get("t") == "error"], f"B 这一轮响应含 error: {body}"
+    assert b_backend.calls_fc + b_backend.calls_text >= 1, \
+        "B 这一轮没用到打桩后端 ⇒ 它走到的是真后端（违反测试不得触真实后端）"
     q = client.get("/api/agent/task", params={"root": root, "role": role,
                                               "conversation_id": conv, "active_only": "true"}).json()
     ids = [t["task_id"] for t in q.get("tasks", [])]

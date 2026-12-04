@@ -13,8 +13,8 @@
   接口不可用时降级成友好提示，绝不白屏。
   本文件与 study/ 下列表脚本属前端；后端能力与打包由后端会话负责。
 -->
-<link rel="stylesheet" href="/style.css?v=20261116e" />
-<link rel="stylesheet" href="/study.css?v=20261112b" />
+<link rel="stylesheet" href="/style.css?v=20261117b" />
+<link rel="stylesheet" href="/study.css?v=20261117d" />
 <style>
   /* 书房局部样式。颜色一律走 style.css 里的变量，不另造色值。 */
   body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font-brand, sans-serif); }
@@ -679,6 +679,7 @@
     <div class="study-actions">
       <button id="btnNewBook" type="button">开新书</button>
       <button id="btnContinue" type="button">继续写作</button>
+      <!-- 2026-11-17 作者定：占用不占侧边栏，入口移到设置页底部「数据管理」。 -->
     </div>
   </aside>
 
@@ -780,6 +781,17 @@
         <p>不要把凭据贴进角色对话或分享给别人。不想提供也可以留空，继续使用公开字幕或自行提供文本；凭据过期后可在这里重新录入。</p>
       </details>
     </div>
+    <hr class="study-settings-divider" />
+    <!-- 2026-11-17 作者定：占用不占侧边栏。设置页底部一个「数据管理」标签，
+         下面跟一颗按钮，点开是带右上角关闭的浮窗（内容同原占用页）。 -->
+    <div class="settings-tab" id="study-data-tab">
+      <div class="settings-tab-title">数据管理</div>
+      <button class="ghost" id="btnSpaceOpen" type="button"
+              title="哪些东西占了地方；清不清由你点">管理 Loom 空间占用</button>
+    </div>
+    <!-- 2026-11-23（U1）：书房页原来没有版本号显示，只有织布机页有。
+         放在设置框里而不是顶栏——顶栏会被 StudyCore.restoreTopbar 整块 replaceChildren，挂那儿会丢。 -->
+    <div id="study-version" class="app-version" title="当前 Loom 版本"><span id="study-version-text"></span></div>
     <div class="row-end"><button class="ghost" data-close-dialog type="button">关闭</button><button id="cn-save" class="primary" type="button">保存</button></div>
     <div id="cn-error" class="error"></div>
  <!--2026-10-30 作者第1 条：模型槽做成**两级折叠菜单**。
@@ -791,15 +803,16 @@
 
 <script src="/iconfont.js?v=20261103a"></script>
 <script src="/browse.js?v=20261112b"></script>
-<script src="/study/core.js?v=20261116d"></script>
+<script src="/study/core.js?v=20261123a"></script>
 <script src="/study/workbench.js?v=20261116f"></script>
-<script src="/study/partner.js?v=20261112b"></script>
+<script src="/study/partner.js?v=20261117a"></script>
 <script src="/study/archive.js?v=20261111a"></script>
-<script src="/study/agents.js?v=20261112b"></script>
-<script src="/study/roles.js?v=20261111a"></script>
+<script src="/study/agents.js?v=20261122a"></script>
+<script src="/study/roles.js?v=20261123a"></script>
 <script src="/study/notes.js?v=20261111a"></script>
 <script src="/study/finder.js?v=20261111a"></script>
 <script src="/study/library.js?v=20261116f"></script>
+<script src="/study/space.js?v=20261123a"></script>
 <script>
 "use strict";
 
@@ -817,6 +830,17 @@ const $ = (id) => document.getElementById(id);
 StudyWorkbench.init();
 // 知识库位置：启动检测迁移 + 设置区块（模块自己挂 body / 监听设置按钮，不改 workbench）
 try { if (window.StudyLibrary) StudyLibrary.init(); } catch (e) { console.warn("知识库位置模块没起来：", e); }
+// 占用页（P9/J）：设置页底部「数据管理」标签里的 btnSpaceOpen → 浮窗统计 + 分级清理
+try { if (window.StudySpace) StudySpace.init(); } catch (e) { console.warn("占用模块没起来：", e); }
+// 2026-11-23（U1）：书房页也显示版本号（与织布机页同一个 /api/version，拉不到就留空）
+try {
+  StudyCore.safeFetch(StudyCore.API.version, { timeout: 5000 }).then((d) => {
+    if (d && d.version) {
+      const el = document.getElementById("study-version-text");
+      if (el) el.textContent = "Loom-mux v" + d.version;
+    }
+  }).catch(() => {});
+} catch (e) { console.warn("版本号没拉到：", e); }
 const CAT_NAMES = { textbook: "写作分析课", material: "个人图书馆", corpus: "个人语料库" };
 
 /* ============ 三个角色（需求文档 §5） ============ */
@@ -974,6 +998,19 @@ async function _loadAccts() {
     const all = (d.账户 || []);
     _acctKinds = {};
     for (const a of all) _acctKinds[a.name] = a.无密码 ? "nopass" : "password";
+    /* 2026-11-17（作者裁定）：本机只允许一个账户。
+       ① 还没有账户 → 登录页直接提示"先建一个"（有密码 / 无密码两条都在注册视图里）；
+       ② 已经有账户 → 注册入口隐藏，只留登录与忘记密码。
+       注册口只在第一次有用；之后不再给第二个账户的入口（后端要不要也硬挡，等他裁定）。 */
+    const regEntry = $("btnReg");
+    const hint = $("loginHint");
+    if (regEntry) regEntry.style.display = "none";
+    if (!all.length) {
+      if (hint) hint.textContent = "这台电脑还没有账户——先建一个（可以带密码，也可以只要名字）";
+      _view("register");
+    } else if (hint) {
+      hint.textContent = "本地账户 · 数据只存在这台电脑";
+    }
     const sel = $("acctSel");
     if (!sel) return;
     sel.replaceChildren();

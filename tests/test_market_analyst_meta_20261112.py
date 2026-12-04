@@ -116,7 +116,7 @@ def test_http_chat_市场分析师_流内无error(tmp_path, monkeypatch):
     monkeypatch.setattr(ac, "_knowledge_items", lambda root, agent: [])
     monkeypatch.setattr(ac, "collab", type("C", (), {
         "begin_turn": staticmethod(lambda role: None),
-        "instruction": staticmethod(lambda role: "")})())
+        "instruction": staticmethod(lambda role, mode="默认": "")})())
     monkeypatch.setattr("loom.routes.get_backend_for", lambda cfg, purpose="": backend)
 
     root = str(tmp_path)

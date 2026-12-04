@@ -1,11 +1,36 @@
 """测试夹具:一个临时 loom 项目 + 可编程的假后端。"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
 from loom.scaffold import init as scaffold_init
+
+
+@pytest.fixture(autouse=True)
+def _restore_environ():
+    """每个用例结束后把 `os.environ` 还原成用例开始前的样子。
+
+    **为什么必须做**（验收与交付 2026-11-17 定位，需求方 07:3x 落到共用区）：
+    `loom.config.load_config()` 里有两次 `load_dotenv(override=True)`（`config.py:159-160`），
+    它把 `~/.loom/.env` 与项目 `.env` **直接写进进程** `os.environ`。`monkeypatch` 只管
+    它自己设的键，管不了这个 ⇒ 一次读配置就把真 key 漏给后面**所有**测试，
+    `routes.get_backend_for()` 于是能构造出真后端，测试静默变成"出去打真端点"：
+    - `test_night7_interleave` 在全量里偏绿、单跑就红，根因就是这条漏 key；
+    - 审查那次抓到的一条真 401，也是同源。
+
+    放在 autouse 而不是逐个文件里：漏点是**共用的**（任何测试读一次配置就漏），
+    只收"已知的两个漏点"等于等下一次漏。
+    """
+    before = dict(os.environ)
+    yield
+    for key in [k for k in os.environ if k not in before]:
+        del os.environ[key]
+    for key, val in before.items():
+        if os.environ.get(key) != val:
+            os.environ[key] = val
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +48,49 @@ def _isolate_library_root(tmp_path_factory, monkeypatch):
     知识库是作者的书稿数据，测试绝不能碰。
     """
     monkeypatch.setenv("LOOM_LIBRARY_ROOT", str(tmp_path_factory.mktemp("library")))
+
+
+@pytest.fixture(autouse=True)
+def _reset_turn_context():
+    """每个用例收尾清空「本轮上下文」（`action_gate` 的 thread-local）。
+
+    真机上不必清：一个请求线程只跑一轮。**测试进程里线程是复用的**——上一个用例跑过
+    `run_turn`（于是设了 role/mode/via/started），下一个用例直接 `run_tool` 就会带着
+    别人的轮上下文进门，被门槛莫名挡掉（0.9.0-beta P4 真踩过：`test_tishe_produces_proposal`
+    被前一个用例的门槛挡红）。这是测试卫生，不是产品行为。
+    """
+    from loom import action_gate
+    action_gate.reset()
+    yield
+    action_gate.reset()
+
+
+@pytest.fixture
+def quiet_mode(monkeypatch):
+    """把行动模式钉成「安静」（门槛 1 = 恒放行）。
+
+    用于「出卡流程本身」的用例：它们要验的是卡/落库/终结，不是门槛；门槛有三档和两个
+    例外，各有专门用例（`test_p4_gate_words_and_trace` / `test_p4_wiring`）。
+    不钉住的话，这些用例的结果会跟着**开发机 `~/.loom/prefs.json` 里作者选的档**变。
+    """
+    from loom import action_gate
+    monkeypatch.setattr(action_gate, "_read_mode", lambda: action_gate.MODE_QUIET)
+
+
+@pytest.fixture
+def set_mode(monkeypatch):
+    """把行动模式钉成指定档（`安静` / `默认` / `主动思考`），返回设置函数。
+
+    通道层的 `run_turn` 会**自己**调 `begin_turn`（于是自己读一次模式），所以用例不能
+    靠"先 begin_turn 再 run_turn"来摆模式——那会被覆盖。钉住模式**来源**才是对的。
+    """
+    from loom import action_gate
+
+    def _set(mode: str) -> str:
+        monkeypatch.setattr(action_gate, "_read_mode", lambda: mode)
+        return mode
+
+    return _set
 
 
 @pytest.fixture

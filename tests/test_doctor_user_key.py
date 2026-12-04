@@ -7,10 +7,25 @@
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from loom import config as cfgmod
 from loom.config import key_is_set, openai_compat_key_is_set
+
+
+@pytest.fixture(autouse=True)
+def _no_env_key_leak():
+    """`key_is_set` 内部走 `load_dotenv(..., override=True)` ⇒ 会把 key 写进**进程**环境，
+    测试结束不还原。2026-11-17 验收定位：全量里 `test_night7_interleave` 偏绿就是靠这条漏 key
+    （它自己没打对桩，于是真的发出外部请求，抓到一条 401）。本模块自己收干净。"""
+    before = os.environ.get("DEEPSEEK_API_KEY")
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    yield
+    os.environ.pop("DEEPSEEK_API_KEY", None)
+    if before is not None:
+        os.environ["DEEPSEEK_API_KEY"] = before
 
 
 @pytest.fixture

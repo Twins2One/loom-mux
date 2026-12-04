@@ -138,6 +138,68 @@
   便条框并排，窄屏折上下；待处理条目 = 标题 + 两行预览 + 删除。 */
 .agent-chat { display: flex; flex-direction: column; }
 .agent-scroll { min-height: 300px; }
+/* 2026-11-17：历史回读失败——底部一行灰字 + 重试，不白屏 */
+.agent-history-err { margin-top: var(--space-3); font-size: 11.5px; color: var(--text-mute);
+  display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+/* G-1（2026-11-17）：视频/教材流水线的固定五段进度指示。
+   五段横排，当前段高亮、已过段打勾色；下面是最后一行进度小字（折叠态只显示最后一行）。
+   失败（.err）时把已收的 status 行展开。 */
+.agent-stages { margin: var(--space-3) 0; padding: 8px 10px;
+  border: 1px solid var(--line-soft); border-radius: var(--radius-sm); background: var(--surface); }
+.agent-stages-bar { display: flex; flex-wrap: wrap; gap: 4px 6px; }
+.agent-stage { font-size: 11px; line-height: 1.6; padding: 1px 6px;
+  border: 1px solid var(--line-soft); border-radius: 999px; color: var(--text-mute); white-space: nowrap; }
+.agent-stage.done { border-color: var(--line); color: var(--text-soft); }
+.agent-stage.on { border-color: var(--seal); color: var(--seal-ink); background: var(--seal-tint); font-weight: 600; }
+.agent-stage-line { margin-top: 5px; font-size: 11.5px; line-height: 1.55; color: var(--text-soft);
+  overflow-wrap: anywhere; }
+.agent-stages.err { border-color: var(--warning); }
+.agent-stages.err .agent-stage-line-item { margin: 2px 0; padding-left: 8px;
+  border-left: 2px solid var(--line); color: var(--text-mute); }
+/* P7-G3e（2026-11-17）：书房候选卡。正文可折叠；note（杂话自检）与 review（一致性）分两行。 */
+.st-proposal { margin: var(--space-3) 0; }
+.st-proposal-body { margin: 4px 0 6px; }
+.st-proposal-body-sum { cursor: pointer; font-size: 11.5px; color: var(--text-mute); user-select: none; }
+.st-proposal-body .pc-proposal-content { margin-top: 4px; }
+.st-proposal-note { margin-top: 6px; font-size: 11.5px; line-height: 1.55; color: var(--text-mute);
+  border-left: 2px solid var(--line); padding-left: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.pc-review-pending { border-style: dashed; background: transparent; color: var(--text-mute); }
+/* P9（2026-11-17）：占用页。总览 + 七列表格；级别三色（绿/黄/灰），路径可断行。 */
+.space-summary { font-size: 14px; margin: 0 0 var(--space-3); }
+.space-status { margin: var(--space-3) 0; }
+.space-table-wrap { overflow-x: auto; }
+.space-table { border-collapse: collapse; width: 100%; min-width: 760px; font-size: 12.5px; }
+.space-table th, .space-table td { text-align: left; padding: 6px 8px;
+  border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+.space-table th { color: var(--text-mute); font-weight: 500; font-size: 11.5px; white-space: nowrap; }
+.space-path { color: var(--text-soft); overflow-wrap: anywhere; word-break: break-all; max-width: 260px; }
+.space-size, .space-count, .space-last, .space-actions { white-space: nowrap; }
+.space-last { color: var(--text-soft); }
+.space-level { display: inline-block; font-size: 11.5px; padding: 1px 7px;
+  border-radius: 999px; border: 1px solid; }
+.space-level.ok { color: var(--success); border-color: var(--success); }
+.space-level.warn { color: var(--warning); border-color: var(--warning); }
+.space-level.forbid { color: var(--text-mute); border-color: var(--line-strong); }
+.space-forbid-note { color: var(--text-mute); font-size: 11.5px; }
+.space-result { color: var(--text-soft); font-size: 11.5px; margin-top: 4px; overflow-wrap: anywhere; white-space: normal; }
+/* 2026-11-17 作者定：占用不再占侧边栏，改成设置页「数据管理」点开的浮窗——
+   较大、右上角关闭、点背景也关。表格沿用上面那套样式。 */
+.settings-tab { margin: var(--space-3) 0; }
+.settings-tab-title { font-size: 13.5px; font-weight: 600; margin-bottom: 6px; }
+.space-modal { position: fixed; inset: 0; background: rgba(0, 0, 0, .34);
+  display: flex; align-items: center; justify-content: center; z-index: 60; }
+.space-modal.hidden { display: none; }
+.space-modal-box { background: var(--bg); border: 1px solid var(--line-strong);
+  border-radius: 10px; padding: var(--space-4); width: min(880px, 92vw);
+  max-height: 82vh; overflow: auto; }
+.space-modal-head { display: flex; align-items: center; justify-content: space-between;
+  gap: var(--space-3); margin-bottom: var(--space-3); }
+.space-modal-head h3 { margin: 0; font-size: 15px; }
+.space-modal-close { border: 1px solid var(--line-strong); background: transparent;
+  border-radius: 8px; padding: 4px 10px; cursor: pointer; font-size: 15px; line-height: 1; }
+.space-modal-body { overflow-x: auto; }
+/* 自动记忆检索现在走工具行（style.css 的 .pc-tool-done），这里只补一点行距。 */
+.pc-memory-feedback { margin: 2px 0 4px; }
 .agent-memos {
   display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3);
   margin-top: var(--space-4);

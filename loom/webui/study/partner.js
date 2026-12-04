@@ -193,13 +193,28 @@ window.StudyPartner = (() => {
     answerAbort = ctl;
     let answer = "", buffer = "", done = false, watchdog = null;
     let memory = null;
+    let curStage = "", stageBox = null;
     let errorText = "这次没接上，已显示的字会留着。";
+    /* G-1（2026-11-17）：取稿/转写这种只报进度、没有正文的阶段，空闲预算用 videoIdle；
+       超时文案按阶段写，区分「卡住」与「没答」。 */
+    const STAGE_BUDGET = { "缓存视频": TIMEOUT.videoIdle, "转写字幕": TIMEOUT.videoIdle,
+      "抽帧与OCR": TIMEOUT.videoIdle, "撰写初稿": TIMEOUT.videoIdle, "转写教材": TIMEOUT.videoIdle };
+    const STAGE_STUCK = {
+      "缓存视频": "取稿还在缓存视频，已经等太久，先停下（不会自动重试）。",
+      "转写字幕": "取稿还在转写，已经等太久，先停下（不会自动重试）。",
+      "抽帧与OCR": "取稿还在抽帧取字，已经等太久，先停下（不会自动重试）。",
+      "撰写初稿": "初稿还在撰写，已经等太久，先停下（不会自动重试）。",
+      "转写教材": "教材还在转写，已经等太久，先停下（不会自动重试）。",
+    };
     function armWatchdog() {
       clearTimeout(watchdog);
+      const budget = curStage ? (STAGE_BUDGET[curStage] || TIMEOUT.videoIdle) : TIMEOUT.answerIdle;
       watchdog = setTimeout(() => {
-        errorText = "等了一会儿还没有下文，已显示的字会留着。";
+        errorText = curStage
+          ? (STAGE_STUCK[curStage] || "还在处理，已经等太久，先停下。")
+          : "等了一会儿还没有下文，已显示的字会留着。";
         ctl.abort();
-      }, TIMEOUT.answerIdle);
+      }, budget);
     }
     armWatchdog();
     function event(ev) {
@@ -217,7 +232,27 @@ window.StudyPartner = (() => {
         assistant.textNode.appendChild(document.createTextNode(ev.text));
         scroll.scrollTop = scroll.scrollHeight;
       } else if (ev.t === "sources" && Array.isArray(ev["引用"])) sources(assistant.row, ev["引用"]);
-      else if (ev.t === "status") document.getElementById(activeIds.hint).textContent = ev.text || "";
+      else if (ev.t === "status") {
+        if (ev.stage) curStage = ev.stage;
+        armWatchdog();   /* G-1：只报进度的阶段也要续命，否则 2 分钟就误判超时 */
+        if (ev.stage) {
+          if (!stageBox) stageBox = window.StudyCore.stageProgress(scroll);
+          stageBox.set(ev.stage, ev.text);
+        } else {
+          document.getElementById(activeIds.hint).textContent = ev.text || "";
+        }
+      } else if (ev.t === "task_prepared" || ev.t === "task_status" || ev.t === "plan_updated") {
+        armWatchdog();   /* G-1：任务事件同样续命 */
+        const hintEl = document.getElementById(activeIds.hint);
+        if (hintEl) {
+          const zh = { ready: "待接续", running: "进行中", waiting_author: "等你拍板",
+                       paused: "已暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消" };
+          const line = ev.t === "task_prepared" ? ("任务就绪" + (ev.goal ? "：" + ev.goal : ""))
+            : ev.t === "plan_updated" ? (ev.text || ev.summary || "计划已更新")
+            : ("任务" + (zh[ev.status] || ev.status || "") + (ev.stop_reason ? "（" + ev.stop_reason + "）" : ""));
+          hintEl.textContent = line + " 〔任务 v" + (ev.revision || 0) + "〕";
+        }
+      }
       else if (ev.t === "error") {
         errorText = ev.text || errorText;
         throw new Error("ask_event");
@@ -253,6 +288,7 @@ window.StudyPartner = (() => {
       if (current === seq && window.StudyCore.isRole("partner")) {
         document.getElementById(activeIds.hint).textContent = errorText;
       }
+      if (stageBox) stageBox.fail();   /* G-1：失败时把已收的 status 行展开 */
     } finally {
       clearTimeout(watchdog);
       answerAbort = null;

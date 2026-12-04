@@ -78,39 +78,33 @@ def test_角色卡与共用卡片有窄栏安全规则():
 
 
 def test_缓存戳已bump():
-    """引用戳一律带文件名断言（`/app.js?v=…`），别用裸 `?v=…` 子串——
-    study.html 里 style.css 的戳会让裸子串断言**假通过**。"""
+    """每个静态资源都必须带 `?v=YYYYMMDD<可选字母>` 戳；**日期新不新由下一条测试把关**。
+
+    2026-11-17 改（需求方代裁）：这条原来把具体日期/字母钉死在断言里（…20261116f），
+    于是每次升戳都要改两处测试文件——一天之内已经因此误红两次，而且第二次漏了
+    `test_new_book_volume_empty.py` 里还有一处同样的硬钉。
+    现在：这里只判「戳在、形状对、两页对齐」；"改了内容忘了升戳" 由
+    `test_缓存版本策略_戳日期不得早于文件改动` 用 mtime 抓（那个才是权威判据）。
+    """
+    import re
+
     base = ts.__file__.rsplit("loom", 1)[0] + "loom/webui/"
     body = open(base + "index.html", encoding="utf-8").read()
-    # 2026-11-12b：写作交互与书房输入/目录能力，保留 a 版候选卡标记隐藏。
-    # app/style/core/browse 与书房对应资源精确戳同步。
-    # 2026-11-16f = 设置文案清理 + AI思考强度 + 单会话上下文上限 + 记忆库位置面板三行；
-    # app 与本轮复审修过的 workbench/library 都动过内容，戳一并前移到 f（style.css 仍是 e）。
-    assert "/app.js?v=20261116f" in body, "index.html 的 app.js 缓存戳未 bump 到 20261116f"
-    # 2026-11-11c = v7 收口：本轮改过的 core.js / app.js / workbench.js / library.js 统一前移，
-    # 避免"改了内容却让浏览器继续吃旧缓存"（总工 xst-mwbt1x80）。
-    assert "/study/core.js?v=20261116d" in body, "index.html 的 core.js 缓存戳未 bump 到 20261116d"
-    # 写死具体戳而不是裸 `/style.css?v=`：本文件开头那条纪律——裸子串会让 study.html 的戳假通过。
-    assert "/style.css?v=20261116e" in body, "index.html 的 style.css 缓存戳未 bump 到 20261116e"
-    # study.html：2026-11-10a 同批（核心 sameRoot / workbench 移除清键 / partner·agents 记忆反馈）；
-    # 2026-11-11a = F2 记忆库面板（core.js 新增 memoryPanel、workbench 挂载、index/study 加承载位）。
-    # 同一批顺带把几处**文件改了戳没动**的历史错配补齐（archive/roles/finder/study.css/style.css），
-    # 判据=文件 mtime 日期不得晚于戳日期（见 docs/H01最小修复候选-20261110.md §缓存戳核对）。
-    study = base + "study.html"
-    study_body = open(study, encoding="utf-8").read()
-    # 2026-11-11c = v7 收口：core / workbench / library 三件本轮都动过，戳一并前移。
-    # 特别记过一笔：library.js 从 20261111a（首版）起内容改到 v6 却**没人动戳** ——
-    # 这正是"改了内容忘了前移戳"的实例，现在由下面的日期守卫 + 精确断言双重把关。
-    # 2026-11-16e：core / workbench / library 三件本轮都动过（三档小字、prefs 失败路径、
-    # 迁移弹层与位置面板），戳一并前移；partner / agents 本轮未动，仍留在 20261112b。
-    for ref in ("/study/core.js?v=20261116d", "/study/workbench.js?v=20261116f",
-                "/study/library.js?v=20261116f",
-                "/study/partner.js?v=20261112b", "/study/agents.js?v=20261112b"):
-        assert ref in study_body, ("study.html 缓存戳未写清:", ref)
-    assert "/style.css?v=20261116e" in study_body, "study.html 的 style.css 缓存戳未与 index.html 对齐"
-    assert "/study.css?v=20261112b" in study_body, "study.html 的 study.css 缓存戳未 bump 到 20261112b"
-    assert "/browse.js?v=20261112b" in body
-    assert "/browse.js?v=20261112b" in study_body
+    study_body = open(base + "study.html", encoding="utf-8").read()
+
+    def _stamp(html: str, name: str) -> str | None:
+        m = re.search(re.escape(name) + r"\?v=(\d{8}[a-z]?)", html)
+        return m.group(1) if m else None
+
+    # 引用戳一律带文件名（裸 `?v=` 会让 study.html 里的戳给 index.html 假通过）。
+    for name in ("/app.js", "/style.css", "/study/core.js", "/browse.js"):
+        assert _stamp(body, name), ("index.html 缺缓存戳:", name)
+    for name in ("/study/core.js", "/study/workbench.js", "/study/library.js",
+                 "/study/partner.js", "/study/agents.js", "/study.css", "/browse.js"):
+        assert _stamp(study_body, name), ("study.html 缺缓存戳:", name)
+    # style.css 两页引用同一份文件，戳必须逐字相同（原意保留）。
+    a, b = _stamp(body, "/style.css"), _stamp(study_body, "/style.css")
+    assert a and b and a == b, ("两页的 style.css 戳不一致:", a, b)
 
 
 def test_缓存版本策略_戳日期不得早于文件改动():

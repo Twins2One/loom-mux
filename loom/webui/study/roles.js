@@ -135,6 +135,14 @@ window.StudyRoles = (() => {
     button.textContent = "正在取稿…";
     status.textContent = "正在取稿，可以留在这页等。";
     hint.textContent = "取稿会外发到 B 站；不会上传本地稿子。";
+    // T20：每次取稿都开一张新的进度条（上一轮画过的行要清掉）。
+    // **只删这一页自己那张**（挂 `id=advisorStages`），别用全局 querySelector 误删
+    // 别的角色页面的进度条。
+    const stageBox = window.StudyCore.stageProgress(null);
+    stageBox.wrap.id = "advisorStages";
+    const oldBox = document.getElementById("advisorStages");
+    if (oldBox) oldBox.remove();
+    document.getElementById("advisorStatus").before(stageBox.wrap);
     const ctl = new AbortController();
     videoAbort = ctl;
     let buffer = "", result = null, errorText = "取稿没有完成；不会自动重试。";
@@ -148,7 +156,12 @@ window.StudyRoles = (() => {
     arm();
     function handle(ev) {
       if (current !== seq) return;
-      if (ev.t === "status") { arm(); status.textContent = ev.text || ""; }
+      if (ev.t === "status") {
+        arm();
+        // 有阶段就画条（并保留文字），认不出阶段就只更新那行文字 —— 与 partner.js 同口径。
+        if (ev.stage) stageBox.set(ev.stage, ev.text || "");
+        else status.textContent = ev.text || "";
+      }
       else if (ev.t === "done") result = ev;
       else if (ev.t === "error") {
         const messages = {
@@ -158,6 +171,7 @@ window.StudyRoles = (() => {
           fetch_failed: ev.text || "取稿失败了，可以先拖字幕文件进来。",
         };
         errorText = messages[ev.code] || ev.text || errorText;
+        stageBox.fail();      // 失败时把已收的 status 行展开，别让进度条停在半路
         throw new Error("video_event");
       }
     }

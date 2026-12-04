@@ -80,28 +80,31 @@ def test_agentic_chapter_two_review_not_hijacked(project):
     assert "第2章现稿正文" in be.calls[0][1]
 
 
-def _client():
+def _client(monkeypatch):
     require_http_transport()
     from starlette.testclient import TestClient
     import loom.server as server
     from loom import routes
     fake = lambda *a, **k: FakeBackend(lambda s, u: EDIT_OUT)  # noqa: E731
-    routes.get_backend_for = fake
-    server.get_backend = lambda cfg: FakeBackend(lambda s, u: EDIT_OUT)
+    # 2026-11-17 验收：原来这里是 `routes.get_backend_for = fake`（直接赋值，永不还原）——
+    # 它会把假后端漏给后面的测试。全量里 test_night7_interleave「偏绿」就是被它带起来的：
+    # 单跑红、全量绿。改成 monkeypatch ⇒ 每条测试自己负责自己的桩。
+    monkeypatch.setattr(routes, "get_backend_for", fake)
+    monkeypatch.setattr(server, "get_backend", lambda cfg: FakeBackend(lambda s, u: EDIT_OUT))
     return TestClient(server.app, base_url="http://127.0.0.1")
 
 
-def test_chapter_step_endpoint_allows_review_when_body_exists(project):
+def test_chapter_step_endpoint_allows_review_when_body_exists(project, monkeypatch):
     _prep(project)
-    r = _client().post("/api/chapter/step",
-                       json={"root": str(project), "chapter": 1, "step": "责任编辑"})
+    r = _client(monkeypatch).post("/api/chapter/step",
+                                  json={"root": str(project), "chapter": 1, "step": "责任编辑"})
     assert r.status_code == 200, r.text[:300]
     assert "foundation_incomplete" not in r.text
 
 
-def test_empty_step_and_full_write_still_blocked(project):
+def test_empty_step_and_full_write_still_blocked(project, monkeypatch):
     _prep(project)
-    client = _client()
+    client = _client(monkeypatch)
     r1 = client.post("/api/chapter/step", json={"root": str(project), "chapter": 1, "step": ""})
     assert r1.status_code == 409 and r1.json()["code"] == "foundation_incomplete"
     r2 = client.post("/api/write", json={"root": str(project), "chapter": 1})

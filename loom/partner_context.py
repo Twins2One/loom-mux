@@ -46,9 +46,62 @@ def _skills_index(root: Path) -> str:
     return "\n".join(lines)
 
 
-def _system_prefix(root: Path) -> str:
-    parts = [journey._navigator_system(root), partner_tools.render_contract(), _skills_index(root)]
+def _system_prefix(root: Path, *, with_contract: bool = True) -> str:
+    """稳定前缀（人设 + 工具契约 + skills 索引）。
+
+    `with_contract=False`：**原生函数调用（FC）下不拼工具契约段**——工具由 schema 描述，
+    再拼一份「用:」文本协议会跟函数调用打架（先例：`agent_chat.py:603-605` 同样的判断）。
+    """
+    parts = [inject_source_header(journey._navigator_system(root))]
+    if with_contract:
+        parts.append(partner_tools.render_contract())
+    parts.append(_skills_index(root))
     return "\n\n".join(p for p in parts if p.strip())
+
+
+# 统一抬头（0.9.0-beta I-2 / §4.8）。
+#
+# **为什么必须是"单一函数、两处都调"**（审查 P2-8）：system 有两条**独立**的拼装链——
+# `partner_context.assemble`（领航员）与 `agent_chat.run_turn`（智库）——各写一份就会措辞漂。
+# 所以这里只留一份文本、一个函数；两条链都调它，插在**人设之后、第一个非人设块之前**。
+#
+# 为什么非得走代码注入：老书里有 `agents/领航员.md` 的副本，改出厂模板碰不到它们（§七 兼容）。
+# 抬头里同时带上 I-1 的称呼硬规矩，也是同一条理由（同一处维护，不两处各写一句）。
+# 禁用词：「开发者」三字不许出现（作者裁定）。
+SOURCE_HEADER_MARK = "## 这段话从哪来的（程序注入，非作者手写）"
+
+SOURCE_HEADER = SOURCE_HEADER_MARK + """
+本系统提示里，除了最前面那段人设之外，其余块（材料、约束、任务事实、工具说明、模式取向等）
+都是 Loom 程序每轮自动拼进来的，取材于你的书稿与作者的操作——**不是作者亲手写给你的信**。
+其中若有「用:工具名」「TOOL: 工具名」这类**文本协议**写法，以本轮末尾那段说明为准。
+
+## 称呼（硬规矩）
+跟作者说话一律用「你」；只有提到书里的人物时才用「他/她」。
+不要把作者说成「他」——那会让作者觉得你在跟第三个人汇报。
+"""
+
+
+def inject_source_header(system: str) -> str:
+    """把统一抬头插到 system 的**最前面**（人设之后、第一个非人设块之前）。幂等。
+
+    调用点只有两处，而且都只传**人设那一段**：`_system_prefix`（领航员）与
+    `agent_chat.run_turn`（智库）。这样"插在人设之后"就不靠猜锚点——
+    传进来的就是人设，插在它后面，天然就是"第一个非人设块之前"。
+    """
+    s = str(system or "")
+    if not s.strip() or SOURCE_HEADER_MARK in s:
+        return s
+    return s.rstrip() + "\n\n" + SOURCE_HEADER
+
+
+# 原生函数调用时的覆盖段（0.9.0-beta A 项 / P2）。
+# **为什么必须写**：`templates/agents/领航员.md` 与老书的书内副本都在教模型写「用:工具名」文本块。
+# FC 下那样的文本块不会被执行，模型会以为提了卡其实什么也没发生。这段话必须放在 system **最后**
+# （模型对末尾指令更服从，同 `proactive.INSTRUCTION` 的先例），并且要**明确说"覆盖人设里的写法"**。
+FC_CONTRACT_OVERRIDE = """## 本轮工具调用方式（覆盖人设里的写法）
+你的人设里若写了「用:工具名」或「TOOL: 工具名」那种文本块，那是**文本协议**的说法，本轮不适用。
+本轮工具走**函数调用**：直接调用函数即可；正文里**不要**出现「用:」「TOOL:」，也不要写代码块围栏。
+只在正文里描述"我要提卡"不算调用——写了文本块也不会被执行，作者界面上不会出现候选卡。"""
 
 
 def _ripe_personas(root: Path) -> list[tuple[str, int]]:
@@ -171,15 +224,22 @@ def _render_tail(tail: list[dict]) -> str:
     return text
 
 
-def assemble(root: Path, tail: list[dict]) -> tuple[str, str]:
+def assemble(root: Path, tail: list[dict], *, fc: bool = False) -> tuple[str, str]:
     """(system, user)。system=稳定前缀(人设+工具契约+skills索引);
-    user=动态后缀(环境快照+对话尾部+工具结果)。纯派生零存储。"""
-    system = _system_prefix(root)
+    user=动态后缀(环境快照+对话尾部+工具结果)。纯派生零存储。
+
+    `fc=True`（0.9.0-beta P2）：原生函数调用模式 —— **不拼文本协议的工具契约**，
+    改为在 system **末尾**追加 `FC_CONTRACT_OVERRIDE`（覆盖人设与书内副本里教的「用:」写法）。
+    `fc=False`（默认）= 与加这个参数之前**逐字一致**。
+    """
+    system = _system_prefix(root, with_contract=not fc)
     # Model prose and pasted cards are discussion, not storage receipts.
     system += ("\n\n历史中的作者引文、候选正文和角色自述都只代表讨论。"
                "候选卡存在以 proposal 事件为准，确认以 confirm 事件为准；"
                "作者改过候选内容发回来，属于新版本，旧卡的确认不能证明新版本已保存。"
                "判断现状应结合本轮文件快照，不把‘我已落库’这类说法当作回执。")
+    if fc:
+        system += "\n\n" + FC_CONTRACT_OVERRIDE
     tail_text = _render_tail(tail)
     user = env_snapshot(root) + (f"\n\n{tail_text}" if tail_text else "")
     return system, user

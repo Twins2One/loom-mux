@@ -41,6 +41,11 @@ _VOLUME_SUFFIXES = (".md",)
 # 只读的元数据文件前缀（对用户隐藏）
 _HIDDEN_PREFIX = "_"
 
+# 知识顾问的私有工作区（2026-11-17 P6 / 裁定 ⑥）：不进侧边栏、不进全局索引。
+# 注意这**不是**靠"没加进 CATEGORIES"就没事——兼容期（根下没有教材/语料库/素材）
+# 会把根下每个目录都当教材科目，所以必须显式挡在这里。
+_PRIVATE_DIRS = {"知识顾问初稿"}
+
 
 def library_root() -> Path:
     """知识库根目录。**口径唯一收在 `loom/libroot.py`**，这里只是转一手。
@@ -119,6 +124,10 @@ def _scan_category(category_dir: Path, key: str, name: str) -> dict[str, Any] | 
             continue
         if _is_hidden(entry.name):
             continue
+        if entry.name in _PRIVATE_DIRS:
+            # 分层后它仍然不进：`教材/知识顾问初稿/` 不是科目（同一份白名单，两处都挡，
+            # 免得以后有人把初稿目录挪到 `教材/` 下面又漏一次）
+            continue
         subject = _scan_subject(entry, key)
         if subject:
             subjects.append(subject)
@@ -176,6 +185,10 @@ def scan_library(root: Path | None = None) -> dict[str, Any]:
             if not entry.is_dir():
                 continue
             if _is_hidden(entry.name):
+                continue
+            if entry.name in _PRIVATE_DIRS:
+                # 初稿是知识顾问的**私人工作区**（裁定 ⑥）：不列进侧边栏、不供 `_all_sections`
+                # 拿去建全局索引。走"跳过"而不是"打个标记"，因为下游是全量消费，任何出现都算泄漏。
                 continue
             subject = _scan_subject(entry, _FALLBACK_KEY)
             if subject:

@@ -7,7 +7,7 @@
    agent 拿不准会自己在对话里反问）。待处理列表只落 localStorage，不进后端。
    蒸馏/取稿/落笔记都会花钱；确认权在 agent 的对话里（提示词已教它先问）。 */
 window.StudyAgents = (() => {
-  const { API, TIMEOUT, makeNode, safeFetch } = window.StudyCore;
+  const { API, TIMEOUT, makeNode, safeFetch, toast } = window.StudyCore;
 
   const ROLES = {
     advisor: {
@@ -69,9 +69,9 @@ window.StudyAgents = (() => {
   }
 
   /* ── 会话状态（每角色独立，内存不落盘）── */
-  const sessions = { advisor: { seq: 0, history: [], abort: null, asking: false },
+  const sessions = { advisor: { seq: 0, history: [], events: [], loaded: false, loading: false, abort: null, asking: false },
                      analyst: { sess: null } };
-  sessions.analyst = { seq: 0, history: [], abort: null, asking: false };
+  sessions.analyst = { seq: 0, history: [], events: [], loaded: false, loading: false, abort: null, asking: false };
 
   /* ── 任务准备架构（2026-11-08 夜间补缺缺口4）── */
   /* 显式任务判定只是前端粗筛（后端 _TASK_GOAL_RE 才是唯一判定;前端只管把 goal 传上去,
@@ -157,6 +157,272 @@ window.StudyAgents = (() => {
     return { row, label };
   }
 
+  /* 2026-11-17 §4.7-G5：B站凭据说明浮窗——不再跳设置页，本页弹「说明 + SESSDATA 输入 + 保存 + 状态行」。
+     复用 GET/PUT /api/study/bili/credential（与设置页 workbench.js 同一接口；设置页那份保留不动）。 */
+  const CRED_URL = "/api/study/bili/credential";
+
+  function openBiliCredDialog() {
+    const old = document.getElementById("study-bili-dialog");
+    if (old) old.remove();
+    const overlay = makeNode("div", "overlay");
+    overlay.id = "study-bili-dialog";
+    const card = makeNode("div", "run-card settings-card");
+    card.style.maxHeight = "82vh";
+    card.style.overflowY = "auto";
+    card.appendChild(makeNode("h3", "", "B站凭据（SESSDATA）"));
+    card.appendChild(makeNode("p", "hint",
+      "它是登录 B 站后浏览器保存的一项登录凭据，不是密码。只存本机；取字幕时发给 B 站验证。不填也能用，只是能取到的字幕会少。"));
+    const lab = makeNode("label", "field-label", "SESSDATA");
+    const input = document.createElement("input");
+    input.type = "password";
+    input.id = "study-bili-sessdata";
+    input.autocomplete = "off";
+    input.autocapitalize = "none";
+    input.spellcheck = false;
+    input.placeholder = "粘贴你的 SESSDATA（留空不改现有值）";
+    lab.htmlFor = input.id;
+    card.append(lab, input);
+    const status = makeNode("p", "hint", "");
+    card.appendChild(status);
+    const row = makeNode("div", "row-end");
+    const close = makeNode("button", "ghost", "关闭"); close.type = "button";
+    const save = makeNode("button", "primary", "保存"); save.type = "button";
+    row.append(close, save);
+    card.appendChild(row);
+    overlay.appendChild(card);
+    document.body.appendChild(overlay);
+
+    const refresh = async () => {
+      const d = await safeFetch(CRED_URL, { timeout: 5000 });
+      if (d && d["已填"]) {
+        status.textContent = "当前已填（尾四位 " + (d["尾四位"] || "—") + "），想换就重新粘。";
+      } else {
+        status.textContent = "还没填。部分 B 站 CC 字幕需要登录凭据；空着也能取公开字幕。";
+      }
+    };
+    const closeAll = () => { document.removeEventListener("keydown", onKey); overlay.remove(); };
+    const onKey = (ev) => { if (ev.key === "Escape") closeAll(); };
+    document.addEventListener("keydown", onKey);
+    overlay.addEventListener("click", (ev) => { if (ev.target === overlay) closeAll(); });
+    close.onclick = closeAll;
+    save.onclick = async () => {
+      const v = (input.value || "").trim();
+      if (!v) { status.textContent = "先粘一段 SESSDATA 再保存；留空就点「关闭」。"; return; }
+      save.disabled = true;
+      status.textContent = "正在保存…";
+      const d = await safeFetch(CRED_URL, {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessdata: v }), timeout: 5000,
+      });
+      save.disabled = false;
+      if (d && d.ok) {
+        input.value = "";
+        if (toast) toast("B站凭据已保存。"); else status.textContent = "已保存。";
+        refresh();
+      } else {
+        status.textContent = (d && d.text) || "B站凭据没存上，再试一次。";
+      }
+    };
+    refresh();
+    input.focus({ preventScroll: true });
+  }
+
+  /* P7-G3e（2026-11-17）：书房对话里的候选卡 + 「落库」按钮。
+     事件：{"t":"proposal","id","slot","content","note"?,"review_pending":true}
+     端点：POST /api/study/proposal/confirm {proposal_id, content?, slot?}
+     回执：200 {ok:true,path,kind,event} / 404 proposal_gone / 400 slot_out_of_scope
+           / 409 library_busy / 500 write_failed（400/409/500 按钮保留可重试，只有 404 禁用）。 */
+  const _pendingReviews = new Map();   // proposal id -> [review 事件]（卡还没出现时缓存待命）
+
+  function kindLabel(kind) {
+    const k = String(kind || "");
+    if (k === "教材" || k === "jiaocai" || k === "textbook") return "教材";
+    if (k === "素材" || k === "sucai" || k === "material") return "素材";
+    if (k === "知识顾问初稿" || k === "chugao" || k === "draft") return "初稿";
+    return "";
+  }
+
+  function renderProposalCard(ev, roleKey, scroll) {
+    if (!scroll) return null;
+    const card = makeNode("div", "pc-proposal st-proposal");
+    if (ev.id != null) card.dataset.proposalId = String(ev.id);
+    card.appendChild(makeNode("span", "pc-proposal-badge", "候选"));
+    const slot = ev.slot || ev["落点"] || "";
+    if (slot) card.appendChild(makeNode("div", "pc-proposal-slot", String(slot)));
+
+    // 正文可折叠（默认展开：作者要先看清内容，才决定落不落）
+    const body = makeNode("details", "st-proposal-body");
+    body.open = true;
+    body.appendChild(makeNode("summary", "st-proposal-body-sum", "正文（点一下收起）"));
+    body.appendChild(makeNode("div", "pc-proposal-content", String(ev.content || ev["内容"] || "")));
+    card.appendChild(body);
+
+    // note（杂话自检）与 review（思考一致性）分两行，不许混成一段
+    if (ev.note) card.appendChild(makeNode("div", "st-proposal-note", String(ev.note)));
+    if (ev.review_pending) card.appendChild(makeNode("div", "pc-review pc-review-pending", "自检中…"));
+
+    const row = makeNode("div", "pc-proposal-actions row-end");
+    const land = makeNode("button", "jc-btn", "落库");
+    land.type = "button";
+    const status = makeNode("span", "hint", "");
+    land.onclick = async () => {
+      if (land.disabled) return;
+      land.disabled = true;                    // 连点防护：点下立刻禁用
+      status.textContent = "正在落库…";
+      try {
+        const r = await fetch("/api/study/proposal/confirm", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ proposal_id: ev.id, content: ev.content, slot: ev.slot }),
+        });
+        let d = null;
+        try { d = await r.json(); } catch (_) { d = null; }
+        if (r.status === 200 && d && d.ok === true) {
+          const k = kindLabel(d.kind);
+          status.textContent = "✓ 已落库" + (k ? " · " + k : "") + (d.path ? " → " + d.path : "");
+          land.textContent = "已落库";
+          return;                              // 成功：保持禁用
+        }
+        if (r.status === 404 && d && d.code === "proposal_gone") {
+          status.textContent = "这张卡不在了（可能已归档或已删除）";
+          return;                              // 404：禁用（用户可见文案只用「不在了」）
+        }
+        status.textContent = (d && (d.message || d["原因"])) || ("没落成（HTTP " + r.status + "）");
+        land.disabled = false;                 // 其它（400/409/500/网络）：保留可重试
+      } catch (_) {
+        status.textContent = "没落成：接口没回应";
+        land.disabled = false;
+      }
+    };
+    row.append(land, status);
+    card.appendChild(row);
+    scroll.appendChild(card);
+    scroll.scrollTop = scroll.scrollHeight;
+
+    const pend = _pendingReviews.get(String(ev.id == null ? "" : ev.id));
+    if (pend && pend.length) {                 // 补挂缓存下来的 review（回放/乱序 → 两遍渲染）
+      for (const rev of pend) attachReviewNode(card, rev);
+      _pendingReviews.delete(String(ev.id));
+    }
+    return card;
+  }
+
+  function attachReviewNode(card, ev) {
+    if (!card) return;
+    const node = reviewLine(ev);
+    const pending = card.querySelector(".pc-review-pending");
+    if (pending) pending.remove();             // 权威 review 到了，撤掉「自检中…」
+    if (node) card.appendChild(node);
+  }
+
+  /* gate 灰字行（同 app.js pnDivider 口径）；review 挂卡（clean 不画）。 */
+  function gateLine(ev) {
+    const t = (ev && typeof ev.text === "string" && ev.text.trim()) ? ev.text.trim() : "";
+    if (t) return makeNode("div", "pn-divider", t);
+    const ratio = (ev && ev.round != null && ev.need != null) ? `第 ${ev.round}/${ev.need} 轮` : "";
+    const head = ratio ? `商讨门槛：${ratio}` : "商讨门槛";
+    const tail = ev && ev.kind === "skipped" ? "，你选择照提，已放行" : (ev && ev.advised ? "，已劝告一次" : "");
+    return makeNode("div", "pn-divider", head + tail);
+  }
+
+  function reviewLine(ev) {
+    if (!ev) return null;
+    const verdict = String(ev.verdict || "");
+    if (verdict === "mismatch") {
+      const why = String(ev.why || "").trim().slice(0, 200);
+      return makeNode("div", "pc-review pc-review-bad", why || "呈现卡和思路对不上");
+    }
+    if (verdict === "failed") return makeNode("div", "pc-review pc-review-warn", "这次没查成");
+    return null;   // clean / 未知 → 不画
+  }
+
+  function attachReviewStudy(scroll, ev) {
+    if (!scroll || !ev) return;
+    const id = String(ev.id == null ? "" : ev.id);
+    const cards = Array.from(scroll.querySelectorAll(".pc-proposal[data-proposal-id]"));
+    const card = id ? cards.find((el) => el.dataset.proposalId === id) : null;
+    if (card) { attachReviewNode(card, ev); return; }
+    if (!id) return;                          // 无 id 无处可挂，直接丢
+    if (!_pendingReviews.has(id)) _pendingReviews.set(id, []);
+    _pendingReviews.get(id).push(ev);          // 卡还没出现：缓存待命（回放时两遍渲染）
+  }
+
+  /* 2026-11-17 历史回读（G-3d 配套）：proposal/gate/review 都落在
+     `知识库/.伙伴对话/agent-<角色>.jsonl`（via="书房"），但本地 sess.history 只存
+     ask/answer 两段文本 ⇒ 一刷新就看不到那张卡。这里按事件顺序重画；
+     proposal 先画卡、review 之后按 data-proposal-id 补（_pendingReviews 两遍渲染正好复用）。 */
+  function paintHistory(scroll, sess, roleKey) {
+    let n = 0;
+    if (sess.events && sess.events.length) {
+      for (const ev of sess.events) {
+        if (!ev) continue;
+        if (ev.t === "user") {
+          if (ev.text) { scroll.appendChild(bubble("user", ev.text).row); n++; }
+        } else if (ev.t === "assistant") {
+          if (ev.memory) {
+            const feedback = window.StudyCore.memoryFeedback(ev.memory);
+            if (feedback) { scroll.appendChild(feedback); n++; }
+          }
+          if (ev.text) { scroll.appendChild(bubble("assistant", ev.text).row); n++; }
+        } else if (ev.t === "proposal") {
+          renderProposalCard(ev, roleKey, scroll); n++;
+        } else if (ev.t === "gate") {
+          scroll.appendChild(gateLine(ev)); n++;
+        } else if (ev.t === "review") {
+          attachReviewStudy(scroll, ev);      // 挂卡，不单独占一行
+        } else if (ev.t === "error") {
+          scroll.appendChild(makeNode("div", "pn-divider", ev.text || "出错了")); n++;
+        }
+        // status（进度噪声）/ confirm（回执不进回放）跳过
+      }
+      return n;
+    }
+    for (const m of sess.history) {
+      if (m.memory) {
+        const feedback = window.StudyCore.memoryFeedback(m.memory);
+        if (feedback) { scroll.appendChild(feedback); n++; }
+      }
+      scroll.appendChild(bubble(m.role, m.text).row); n++;
+    }
+    return n;
+  }
+
+  async function loadHistory(roleKey, sess, scroll, current) {
+    if (sess.loading) return;
+    sess.loading = true;
+    // conversation_id 必须与 ask() 里发的一致（roleKey），后端按它过滤落盘事件；
+    // 传「默认」会一条都取不到（端点默认值只是兜底）。
+    const url = "/api/study/agent/history?role=" + encodeURIComponent(ROLES[roleKey].askRole)
+      + "&conversation_id=" + encodeURIComponent(roleKey) + "&limit=80";
+    const d = await safeFetch(url, { timeout: 15000 });
+    sess.loading = false;
+    if (current !== sessions[roleKey].seq) return;     // 已切走，丢弃
+    const old = scroll.querySelector(".agent-history-err");
+    if (old) old.remove();
+    if (!d || d.ok === false) {
+      // 失败不白屏：留当前内容，底部一行灰字，可重试
+      const line = makeNode("div", "agent-history-err muted");
+      const msg = (d && d.code) ? ("历史回读失败（" + d.code + "）") : "历史回读失败（接口没回应）";
+      line.appendChild(makeNode("span", "", msg + "　"));
+      const retry = makeNode("button", "ghost mini", "重试");
+      retry.type = "button";
+      retry.onclick = () => loadHistory(roleKey, sess, scroll, current);
+      line.appendChild(retry);
+      scroll.appendChild(line);
+      return;
+    }
+    const evs = Array.isArray(d["事件"]) ? d["事件"] : [];
+    sess.events = evs;
+    sess.history = evs.filter((e) => e && (e.t === "user" || e.t === "assistant"))
+      .map((e) => ({ role: e.t === "user" ? "user" : "assistant",
+                     text: e.text || "", memory: e.memory || null }));
+    sess.loaded = true;
+    // 重画：先清空，再按事件顺序画（proposal 先画卡，review 后按 id 补）
+    scroll.replaceChildren();
+    if (!paintHistory(scroll, sess, roleKey)) {
+      scroll.appendChild(makeNode("div", "pc-empty", ROLES[roleKey].emptyText));
+    }
+  }
+
   /* ── 页面渲染 ── */
   function render(roleKey) {
     const R = ROLES[roleKey];
@@ -179,12 +445,7 @@ window.StudyAgents = (() => {
     head.appendChild(makeNode("p", "role-duty", R.emptyText));
     if (roleKey === "advisor") {
       const help = makeNode("button", "ghost", "B站凭据怎么获取？"); help.type = "button";
-      help.onclick = () => {
-        document.getElementById("btnSettings").click();
-        const details = document.getElementById("bili-credential-help");
-        details.open = true; details.querySelector("summary").focus();
-        details.scrollIntoView({ block: "center" });
-      };
+      help.onclick = () => openBiliCredDialog();
       head.appendChild(help);
     }
     panel.appendChild(head);
@@ -194,14 +455,8 @@ window.StudyAgents = (() => {
     chat.setAttribute("aria-label", R.name + "对话");
     const scroll = makeNode("div", "pc-scroll agent-scroll");
     scroll.setAttribute("aria-live", "polite");
-    if (!sess.history.length) scroll.appendChild(makeNode("div", "pc-empty", R.emptyText));
-    for (const m of sess.history) {
-      if (m.memory) {
-        const feedback = window.StudyCore.memoryFeedback(m.memory);
-        if (feedback) scroll.appendChild(feedback);
-      }
-      scroll.appendChild(bubble(m.role, m.text).row);
-    }
+    const painted = paintHistory(scroll, sess, roleKey);
+    if (!painted) scroll.appendChild(makeNode("div", "pc-empty", R.emptyText));
 
     const inputRow = makeNode("div", "pc-input-row");
     const input = makeNode("textarea", "pc-input");
@@ -272,6 +527,7 @@ window.StudyAgents = (() => {
       n.classList.toggle("on", n.dataset.role === roleKey));
 
     input.focus({ preventScroll: true });
+    if (!sess.loaded) loadHistory(roleKey, sess, scroll, current);   // 进页拉一次回读
     loadReady(current, roleKey);
     /* 夜间补缺最终班(§2g):刷新恢复——启动即拉任务快照,当前任务行零模型回显。 */
     loadTaskSnapshot(roleKey);
@@ -350,13 +606,7 @@ window.StudyAgents = (() => {
     }
     hint.textContent = "";
     scroll.replaceChildren();
-    for (const m of sess.history) {
-      if (m.memory) {
-        const feedback = window.StudyCore.memoryFeedback(m.memory);
-        if (feedback) scroll.appendChild(feedback);
-      }
-      scroll.appendChild(bubble(m.role, m.text).row);
-    }
+    paintHistory(scroll, sess, roleKey);   // 回读的事件 / 本地 history 都按同一套画
     scroll.appendChild(bubble("user", question).row);
     const assistant = bubble("assistant", "");
     scroll.appendChild(assistant.row);
@@ -370,13 +620,28 @@ window.StudyAgents = (() => {
     sess.abort = ctl;
     let answer = "", buffer = "", done = false, watchdog = null;
     let memory = null;
+    let curStage = "", stageBox = null;
     let errorText = "这次没接上，已显示的字会留着。";
+    /* G-1（2026-11-17）：取稿/转写这种只报进度、没有正文的阶段，空闲预算用 videoIdle；
+       超时文案按阶段写，区分「卡住」与「没答」（不再用通用的「等了一会儿还没有下文」）。 */
+    const STAGE_BUDGET = { "缓存视频": TIMEOUT.videoIdle, "转写字幕": TIMEOUT.videoIdle,
+      "抽帧与OCR": TIMEOUT.videoIdle, "撰写初稿": TIMEOUT.videoIdle, "转写教材": TIMEOUT.videoIdle };
+    const STAGE_STUCK = {
+      "缓存视频": "取稿还在缓存视频，已经等太久，先停下（不会自动重试）。",
+      "转写字幕": "取稿还在转写，已经等太久，先停下（不会自动重试）。",
+      "抽帧与OCR": "取稿还在抽帧取字，已经等太久，先停下（不会自动重试）。",
+      "撰写初稿": "初稿还在撰写，已经等太久，先停下（不会自动重试）。",
+      "转写教材": "教材还在转写，已经等太久，先停下（不会自动重试）。",
+    };
     const armWatchdog = () => {
       clearTimeout(watchdog);
+      const budget = curStage ? (STAGE_BUDGET[curStage] || TIMEOUT.videoIdle) : TIMEOUT.answerIdle;
       watchdog = setTimeout(() => {
-        errorText = "等了一会儿还没有下文，已显示的字会留着。";
+        errorText = curStage
+          ? (STAGE_STUCK[curStage] || "还在处理，已经等太久，先停下。")
+          : "等了一会儿还没有下文，已显示的字会留着。";
         ctl.abort();
-      }, TIMEOUT.answerIdle);
+      }, budget);
     };
     armWatchdog();
     const event = (ev) => {
@@ -397,17 +662,38 @@ window.StudyAgents = (() => {
         assistant.textNode.appendChild(document.createTextNode(ev.text));
         scroll.scrollTop = scroll.scrollHeight;
       } else if (ev.t === "status") {
-        hint.textContent = ev.text || "";
-        /* 工具进展同步进进行中气泡；delta 已到后若工具仍在跑（asking=true 且无新正文），
-           重建一个工作态气泡（审查 #8：工具全过程统一进行中标志） */
-        if (!working.row.parentNode && sess.asking && ev.text) {
-          const w2 = workingBubble();
-          working = w2;
-          scroll.appendChild(w2.row);
+        if (ev.stage) curStage = ev.stage;
+        armWatchdog();   /* G-1：只报进度的阶段也要续命，否则 2 分钟就误判超时 */
+        if (ev.stage) {
+          if (!stageBox) stageBox = window.StudyCore.stageProgress(scroll);
+          if (working.row.parentNode) working.row.remove();   // 阶段条本身就是进度指示，别再叠「正在思考」
+          stageBox.set(ev.stage, ev.text);
+        } else {
+          hint.textContent = ev.text || "";
+          /* 工具进展同步进进行中气泡；delta 已到后若工具仍在跑（asking=true 且无新正文），
+             重建一个工作态气泡（审查 #8：工具全过程统一进行中标志） */
+          if (!working.row.parentNode && sess.asking && ev.text) {
+            const w2 = workingBubble();
+            working = w2;
+            scroll.appendChild(w2.row);
+          }
+          if (working.row.parentNode && ev.text) working.label.textContent = ev.text;
         }
-        if (working.row.parentNode && ev.text) working.label.textContent = ev.text;
         scroll.scrollTop = scroll.scrollHeight;
+      } else if (ev.t === "proposal") {
+        armWatchdog();
+        sess.events.push(ev);          // 本轮卡也进事件流：重画/回读时按顺序重放
+        renderProposalCard(ev, roleKey, scroll);
+      } else if (ev.t === "gate") {
+        armWatchdog();
+        sess.events.push(ev);
+        scroll.appendChild(gateLine(ev));
+        scroll.scrollTop = scroll.scrollHeight;
+      } else if (ev.t === "review") {
+        sess.events.push(ev);
+        attachReviewStudy(scroll, ev);
       } else if (ev.t === "task_prepared" || ev.t === "task_status" || ev.t === "plan_updated") {
+        armWatchdog();   /* G-1：任务事件同样续命 */
         /* 任务准备架构（2026-11-08 §9）:轻量"当前任务/正在做什么"一行,简单问答不出现(无该事件) */
         const zh = { ready: "待接续", running: "进行中", waiting_author: "等你拍板",
                      paused: "已暂停", blocked: "受阻", completed: "已完成", cancelled: "已取消" };
@@ -452,6 +738,8 @@ window.StudyAgents = (() => {
       if (!done) throw new Error("incomplete");
       sess.history.push({ role: "user", text: question }, { role: "assistant", text: answer, memory });
       sess.history = sess.history.slice(-12);
+      sess.events.push({ t: "user", text: question }, { t: "assistant", text: answer, memory });
+      sess.events = sess.events.slice(-200);   // 重画用的事件流，别无限长
       hint.textContent = "";
       if (fromMemo && opts.memoId) {
         markMemo(roleKey, opts.memoId, "done");
@@ -459,6 +747,7 @@ window.StudyAgents = (() => {
       }
     } catch (_) {
       if (current === sess.seq) hint.textContent = errorText;
+      if (stageBox) stageBox.fail();   /* G-1：失败时把已收的 status 行展开（折叠态只显示最后一行） */
       if (fromMemo && opts.memoId) markMemo(roleKey, opts.memoId, "failed");
     } finally {
       if (working.row.parentNode) working.row.remove();   /* 无论成败，进行中指示收尾摘掉 */

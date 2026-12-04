@@ -22,6 +22,7 @@ from __future__ import annotations
 _KEEP_AUTHOR =12
 _KEEP_DECIDE =8
 _KEEP_AGENT =10
+_KEEP_TRACE =8      # 0.9.0-beta ⑦：门槛(gate)/一致性自检(review) 的留痕，进摘要最多 8 条
 _ITEM_MAX =120
 
 _KIND = {
@@ -29,6 +30,10 @@ _KIND = {
     "confirm": "decide",
     "candidate": "decide",
     "assistant": "agent",
+    # 2026-11-17（裁定 ⑦）：这两类是"凭什么没出卡 / 凭什么说不一致"的凭据，
+    # 压缩时不能静默丢掉——否则归档之后就再也查不到当时的判据。
+    "gate": "trace",
+    "review": "trace",
 }
 
 
@@ -38,14 +43,21 @@ def _clip(s, n=_ITEM_MAX):
 
 
 def _bucket(events):
-    out = {"author": [], "decide": [], "agent": []}
+    out = {"author": [], "decide": [], "agent": [], "trace": []}
     for ev in events:
         if not isinstance(ev, dict):
             continue
         kind = _KIND.get(str(ev.get("t") or ""))
         if kind is None:
             continue
-        if kind == "author":
+        if kind == "trace":
+            # gate：门槛为什么拦/放（kind + text）；review：一致性自检的结论（verdict + why）。
+            # **只搬事件里已有的字段**，不新写一个字（压缩"不许编"是既有纪律）。
+            if (ev.get("t") or "") == "gate":
+                text = "%s %s" % (ev.get("kind") or "", ev.get("text") or "")
+            else:
+                text = "%s %s" % (ev.get("verdict") or "", ev.get("why") or "")
+        elif kind == "author":
             text = ev.get("text")
         elif kind == "agent":
             text = ev.get("text")
@@ -72,6 +84,9 @@ def summarize(events, role=""):
     if b["agent"]:
         lines.append((role or "\u6211") + "\u7ed9\u8fc7\u7684\u7ed3\u8bba:")
         lines.extend("- " + t for t in b["agent"][-_KEEP_AGENT:])
+    if b.get("trace"):
+        lines.append("\u4e00\u81f4\u6027\u68c0\u67e5:")
+        lines.extend("- " + t for t in b["trace"][-_KEEP_TRACE:])
     return "\n".join(lines)
 
 

@@ -94,15 +94,20 @@ def save_note(title: str, subject: str, text: str) -> dict:
     return {"ok": True, "路径": str(target), "字数": len(re.sub(r"\s+", "", body))}
 
 
-def ingest(title: str, text: str, emit: Callable[[dict], None], *,
-           subject: str = DEFAULT_SUBJECT, source: str = "",
-           backend: Any = None, should_cancel: Callable[[], bool] | None = None) -> None:
-    """③ 理解 → ④ 沉淀。事件：status / delta / done / error（与书房伙伴同构）。"""
+def organize(title: str, text: str, emit: Callable[[dict], None], *,
+             subject: str = DEFAULT_SUBJECT, source: str = "",
+             backend: Any = None, should_cancel: Callable[[], bool] | None = None) -> str:
+    """③ 理解（**只这一步，不写盘**）：把稿子整理成笔记正文，返回正文；失败返回空串。
+
+    为什么要从 `ingest` 里拆出来（0.9.0-beta G-4）：卡片的语义是"作者点了才落盘"。
+    焊在一起的写法只有两种结局——要么确认时又调一次模型（违背 F 的"确认要毫秒级"），
+    要么提案时就已经写盘（等于没拍板）。拆开之后：**成本落在提案时**，确认时只 `save_note`。
+    """
     ts = time.strftime("%Y%m%d-%H%M%S")
     raw = (text or "").strip()
     if not raw:
         emit({"t": "error", "ts": ts, "code": "empty_text", "text": "稿子是空的，先把字幕或转写贴进来。"})
-        return
+        return ""
     if len(raw) > MAX_TEXT_CHARS:
         raw = raw[:MAX_TEXT_CHARS]
         emit({"t": "status", "ts": ts, "text": f"稿子太长，只用了前 {MAX_TEXT_CHARS} 字。"})
@@ -114,7 +119,7 @@ def ingest(title: str, text: str, emit: Callable[[dict], None], *,
             backend = get_backend(studio_config())
         except Exception as e:      # noqa: BLE001 - 没接模型是常态
             emit({"t": "error", "ts": ts, "code": "no_backend", "text": str(e)})
-            return
+            return ""
 
     emit({"t": "status", "ts": ts, "text": f"正在整理（{len(raw)} 字），一次模型调用…"})
     chunks: list[str] = []
@@ -135,12 +140,28 @@ def ingest(title: str, text: str, emit: Callable[[dict], None], *,
         if code:
             ev["code"] = code
         emit(ev)
-        return
+        return ""
 
     note = (note or "".join(chunks)).strip()
     if not note:
         emit({"t": "error", "ts": ts, "code": "empty_note", "text": "模型这次没给出内容，什么都没写。"})
-        return
+        return ""
+    return note
+
+
+def ingest(title: str, text: str, emit: Callable[[dict], None], *,
+           subject: str = DEFAULT_SUBJECT, source: str = "",
+           backend: Any = None, should_cancel: Callable[[], bool] | None = None) -> None:
+    """③ 理解 → ④ 沉淀。事件：status / delta / done / error（与书房伙伴同构）。
+
+    **对外行为逐字不变**：它就是 `organize(...)` + `save_note(...)` 的组合调用。
+    作者在界面上点的那条路（`/api/study/material`）仍然该一次做完，所以不把它改成两段。
+    """
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    note = organize(title, text, emit, subject=subject, source=source,
+                    backend=backend, should_cancel=should_cancel)
+    if not note:
+        return          # organize 已经把 error 发出去了（空稿 / 没后端 / 模型没给 / 调用失败）
 
     saved = save_note(title, subject, note)
     if not saved.get("ok"):

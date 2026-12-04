@@ -17,10 +17,11 @@ import json
 import os
 import queue
 import threading
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .library import library_root, read_volume, scan_library
@@ -33,8 +34,15 @@ router = APIRouter(prefix="/api/study", tags=["study"])
 
 @router.get("/health")
 def health() -> dict:
-    """书房模块存活探针。前端启动时可先打这一枪，确认壳已就位。"""
-    return {"ok": True, "module": "study", "version": "0.8.0-dev"}
+    """书房模块存活探针。前端启动时可先打这一枪，确认壳已就位。
+
+    2026-11-23（U3）：`version` 原来硬写 `"0.8.0-dev"`，与 `/api/version`、界面显示的
+    版本号三处各说一套（源码明明是 0.8.13 / 0.9.0-beta，这里却像是另一次发版）。
+    改成跟包版本同源：`loom.__version__` 是唯一真源（`packaging/loom.spec` 也只读它）。
+    """
+    from .. import __version__
+
+    return {"ok": True, "module": "study", "version": __version__}
 
 
 @router.get("/library")
@@ -172,6 +180,45 @@ def ask_route(b: AskBody):
         _saw_error = False
         _put = q.put
 
+        # ── G-3d 书房事件落盘（0.9.0-beta 裁定 ⑧：复用 agent-<角色>.jsonl + via 前缀）──
+        # 为什么必须做：书房的候选卡要能被 `partner_store.find_proposal(知识库根)` 找到，
+        # 作者点「落库」才有东西可确认；`gate`/`review` 也要在回放里活着。
+        # 三条纪律：①只落白名单事件（`delta`/`done` 是流式协议，不进历史）；
+        # ②每条带 `via:"书房"` + `conversation_id`——`agent-<角色>.jsonl` 是书房与智库
+        # 共用一份，智库的 `deliberate._events` 靠 via 才不会把书房提问算成商讨轮；
+        # ③`_side` 先摘掉（§5 白名单）。
+        _STUDY_EVENTS = ("user", "assistant", "status", "proposal", "gate", "review", "error")
+        _persist_role = (b.role or "").strip()
+        try:
+            from ..collab import _ALL_ROLES as _ROLES
+            _can_persist = _persist_role in _ROLES
+        except Exception:      # noqa: BLE001 - 拿不到角色表就干脆不落（宁缺勿错）
+            _can_persist = False
+        _stamp = time.strftime("%Y%m%d-%H%M%S")
+
+        def _persist_study(ev: dict) -> None:
+            if not _can_persist or not isinstance(ev, dict):
+                return
+            if ev.get("t") not in _STUDY_EVENTS:
+                return
+            body = {k: v for k, v in ev.items() if k != "_side"}
+            body["via"] = "书房"
+            body.setdefault("conversation_id", b.conversation_id or "默认")
+            body.setdefault("ts", _stamp)
+            try:
+                from .. import agent_chat as _ac
+                from .library import library_root as _libroot
+                with _requests.effect(_ticket) as allowed:
+                    if not allowed:
+                        return
+                    _ac._append_event(_libroot(), _persist_role, body)
+            except Exception:      # noqa: BLE001 - 历史写不进去不许把这一轮问答搞崩
+                pass
+
+        # 作者这一问本身也要进历史（否则回放里只有回答、没有问句）
+        if b.question:
+            _persist_study({"t": "user", "text": b.question})
+
         def _emit_capture(ev: dict) -> None:
             nonlocal _saw_error
             if _cancelled():
@@ -181,6 +228,7 @@ def ask_route(b: AskBody):
                     _all_delta.append(str(ev["text"]))
                 elif ev.get("t") == "error":
                     _saw_error = True
+                _persist_study(ev)
             _put(ev)
 
         try:
@@ -230,6 +278,10 @@ def ask_route(b: AskBody):
         except Exception as e:      # noqa: BLE001 - 兜底，别让流挂死
             q.put({"t": "error", "text": f"意外错误：{e}"})
         finally:
+            # G-3d：把这一轮的回答落成一条 `assistant`（`delta` 是流式协议、不进历史）。
+            # 有 error 就不落——失败不算产出（与 outcome 同一条纪律）。
+            if _all_delta and not _saw_error:
+                _persist_study({"t": "assistant", "text": "".join(_all_delta)})
             q.put(None)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -302,6 +354,18 @@ def video_fetch(b: VideoFetchBody):
     cancel = threading.Event()
 
     def worker():
+        # 2026-11-23（T20，作者选"接上"）：这条独立页的取稿端点原来**没挂 sink**，
+        # 只发一条「正在取稿…」⇒ 界面看不出走到哪一段，长视频还容易被看门狗误掐。
+        # 照 `ask.py::_tool_with_progress` 的写法挂上：`stage` 只在 `stage_of` 认得出时才放
+        # （认不出就不放这个键，让前端保持上一段——与 partner.js/agents.js 同一口径）。
+        def _sink(line: str) -> None:
+            ev = {"t": "status", "text": str(line).strip()}
+            st = _v.stage_of(line)
+            if st:
+                ev["stage"] = st
+            q.put(ev)
+
+        old_sink = _v.set_progress_sink(_sink)
         try:
             q.put({"t": "status", "text": "正在取稿（下载字幕 / 本地转写）…"})
             out = _v.fetch_text(b.target, start=b.start, end=b.end, ocr=b.ocr)
@@ -323,6 +387,8 @@ def video_fetch(b: VideoFetchBody):
         except Exception as e:      # noqa: BLE001 - 兜底，别让流挂死
             q.put({"t": "error", "code": "unexpected", "text": f"意外错误：{e}"})
         finally:
+            # 摘回调放 finally：这条区间之外挂着它会把无关日志也当进度发出去。
+            _v.set_progress_sink(old_sink)
             q.put(None)
 
     threading.Thread(target=worker, daemon=True).start()
@@ -435,6 +501,69 @@ def notes_get(path: str = Query(..., description="册文件绝对路径")) -> di
     from . import notes as _n
     data = _n.load(path)
     return {"ok": True, "笔记": data.get("笔记") or []}
+
+
+# ── 书房对话回读（0.9.0-beta）：刷新页面后还能看到卡与自检结论 ──────────────────
+@router.get("/agent/history")
+def agent_history_ep(role: str = Query(..., description="知识顾问 / 语料分析师"),
+                     conversation_id: str = Query("默认"),
+                     limit: int = Query(80, ge=1, le=400)) -> dict:
+    """把 `知识库/.伙伴对话/agent-<角色>.jsonl` 里**本通道**的事件按顺序回给前端。
+
+    为什么必须有（G-3d 的配套）：卡、`gate`、`review` 都落在 jsonl 里，但前端 `sess.history`
+    只存 ask/answer 两段文本 ⇒ **一刷新，作者就看不到自己刚出的那张卡了**。
+    这里按 `via=="书房"` 过滤再给出去——同一份文件里还混着智库（作者）问答，
+    不过滤的话书房对话里会冒出智库整段。
+
+    **只读**：不落盘、不改任何状态、不调模型。
+    """
+    from .. import agent_chat
+    from .library import library_root
+
+    role = (role or "").strip()
+    if not role:
+        return {"ok": False, "code": "bad_role", "message": "要给角色名。"}
+    cid = (conversation_id or "默认").strip() or "默认"
+    try:
+        evs = agent_chat.history(library_root(), role, tail=4000)
+    except ValueError as e:      # `_chat_rel` 只认 _ALL_ROLES，认不出就明说
+        return {"ok": False, "code": "bad_role", "message": str(e)}
+    keep = ("user", "assistant", "status", "proposal", "gate", "review", "error", "confirm")
+    out = [e for e in evs
+           if isinstance(e, dict) and e.get("via") == "书房"
+           and e.get("t") in keep
+           and (str(e.get("conversation_id") or "默认") == cid)]
+    return {"ok": True, "共": len(out), "事件": out[-int(limit):]}
+
+
+# ── 候选卡确认（0.9.0-beta G-3c）：书房唯一的写入口 ────────────────────────────
+class ProposalConfirmBody(BaseModel):
+    proposal_id: str = ""
+    content: str = ""      # 可选：作者改过的正文（卡上「改一改」）
+    slot: str = ""          # 可选：作者换过的落点（卡上「换落点」）
+
+
+@router.post("/proposal/confirm")
+def proposal_confirm_ep(b: ProposalConfirmBody):
+    """作者在书房候选卡上点「落库」。**毫秒级**：绝不调模型。
+
+    契约（前端照这个写，别各发明一套）：
+      200 `{ok:true,path,kind,event}`
+      404 `proposal_gone`       —— 卡不在了（**文案不许说「已过期」**）
+      400 `slot_out_of_scope`   —— 落点不在 `教材/` 或 `素材/` 之下
+      409 `library_busy`        —— 知识库正被别的写任务占着（互斥，不是 bug）
+      409 `slot_exists`         —— 同名教材已有**手写**正文，不覆盖（换册名再点）
+      500 `write_failed`        —— 写盘失败（原始原因在 message 里）
+    """
+    from . import proposal as _proposal
+
+    out = _proposal.confirm(b.proposal_id, content=b.content, slot=b.slot)
+    if out.get("ok"):
+        return out
+    code = str(out.get("code") or "write_failed")
+    status = {"proposal_gone": 404, "slot_out_of_scope": 400,
+              "library_busy": 409, "slot_exists": 409}.get(code, 500)
+    return JSONResponse(status_code=status, content=out)
 
 
 class NoteBody(BaseModel):

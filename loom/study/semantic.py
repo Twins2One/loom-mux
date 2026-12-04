@@ -178,7 +178,7 @@ def reload():
 	return {**info, "attempted": attempted, "loaded": loaded, "last_err": _LAST_ERR}
 
 
-def embed(texts, batch=16):
+def embed(texts, batch=16, name: str = ""):
     """把一组文本变成单位向量（L2归一化，余弦=点积）。错了返回 None，不抛。
 
     **必须分块**（2026-10-30 实测踩到）：
@@ -199,8 +199,9 @@ def embed(texts, batch=16):
         for start in range(0, len(texts), step):
             chunk = texts[start:start + step]
             #2026-10-31：每处理完一块报一次进度（预热时按钮要显示）
-            if _PROGRESS["on"]:
-                _PROGRESS["done"] = int(_PROGRESS["done"]) + len(chunk)
+            _pg = _prog(name)
+            if _pg["on"]:
+                _pg["done"] = int(_pg["done"]) + len(chunk)
             encs = [tok.encode(x) for x in chunk]
             maxlen = max(len(e.ids) for e in encs)
             ids = np.zeros((len(chunk), maxlen), dtype=np.int64)
@@ -232,7 +233,7 @@ def embed(texts, batch=16):
             vec = vec / norms
             out.append(vec.astype('float32'))
             #2026-10-31：让一下 CPU。预热是后台活儿，不该抢光前台写作的手感。
-            if _PROGRESS["on"]:
+            if _prog(name)["on"]:
                 import time as _t2
                 _t2.sleep(0.03)
         if not out:
@@ -266,25 +267,39 @@ def rank(query, docs, top_k=10):
 INDEX_VERSION =1
 
 
-def _index_file():
+def _index_file(name: str = ""):
+    """索引文件。`name=""` = 全局索引 `index.npz`（**现行为逐字不变**）；
+    `name="初稿"` = 另一套 `index-初稿.npz`（0.9.0-beta 裁定 ⑥：初稿绝不并进全局索引）。
+    """
     from ..config import user_config_dir
     d = user_config_dir() / "embed-index"
     d.mkdir(parents=True, exist_ok=True)
-    return d / "index.npz"
+    safe = "".join(ch for ch in str(name or "") if ch.isalnum() or ch in "_-")[:24]
+    return d / (f"index-{safe}.npz" if safe else "index.npz")
 
 
 
 
 #2026-10-31：预热进度。前端拿它在按钮上显示「预热 42%」。
-_PROGRESS = {"done": 0, "total": 0, "on": False}
+#
+# 0.9.0-beta（知识与多模态复核指出）：这个也**必须按 name 分桶**——`index_status(name)` 在
+# "建中"时读 `progress()` 出百分比；只把 `_BUILDING`/`_BUILD_STATE` 分桶、`_PROGRESS` 仍是单例，
+# 初稿那次 build 就会把全局那次的百分比盖掉（面板上跳的是另一套索引的数）。
+_PROGRESS: dict[str, dict] = {}
 
 
-def progress():
-    """当前预热进度（百分数）。没在预热就返回 100。"""
-    if not _PROGRESS["on"]:
+def _prog(name: str = "") -> dict:
+    return _PROGRESS.setdefault(str(name or ""),
+                                {"done": 0, "total": 0, "on": False})
+
+
+def progress(name: str = ""):
+    """当前预热进度（百分数）。没在预热就返回 100。`name` 选哪一套索引（空 = 全局）。"""
+    p = _prog(name)
+    if not p["on"]:
         return 100
-    total = max(1, int(_PROGRESS["total"] or 0))
-    return max(0, min(100, int(_PROGRESS["done"] * 100 / total)))
+    total = max(1, int(p["total"] or 0))
+    return max(0, min(100, int(p["done"] * 100 / total)))
 
 
 def _stamp():
@@ -322,11 +337,15 @@ def fingerprint(texts):
     return h.hexdigest()[:16]
 
 
-def load_index(count, fp=""):
-    """读磁盘索引。没有 / 过期 / 段数或内容对不上 → None。"""
+def load_index(count, fp="", name: str = ""):
+    """读磁盘索引。没有 / 过期 / 段数或内容对不上 → None。
+
+    `name` 选哪一套索引（空 = 全局）。初稿那套读不到时**不许**退回全局——
+    退回就等于把全局索引拿去当初稿的排名，是"混进去"的另一种写法。
+    """
     try:
         import numpy as np
-        p = _index_file()
+        p = _index_file(name)
         if not p.is_file():
             return None
         z = np.load(p, allow_pickle=False)
@@ -344,7 +363,7 @@ def load_index(count, fp=""):
         return None
 
 
-def save_index(mat, fp=""):
+def save_index(mat, fp="", name: str = ""):
     """存磁盘。先写临时件再改名，不让半截文件被下次读到。
 
     2026-10-30 实测踩到的坑：`np.savez("x.tmp")` 会**自动补 .npz**，
@@ -353,7 +372,7 @@ def save_index(mat, fp=""):
     """
     try:
         import numpy as np
-        p = _index_file()
+        p = _index_file(name)
         tmp = p.with_name(p.stem + ".tmp.npz")
         np.savez(tmp, mat=mat, count=int(mat.shape[0]), stamp=_stamp(), fp=str(fp or ""))
         if p.exists():
@@ -365,35 +384,47 @@ def save_index(mat, fp=""):
         return False
 
 
-def build_index(texts, batch=16):
-    """算全库向量并存盘。返回矩阵（或 None）。"""
-    _PROGRESS["on"] = True
-    _PROGRESS["total"] = len(texts)
-    _PROGRESS["done"] = 0
+def build_index(texts, batch=16, name: str = ""):
+    """算全库向量并存盘。返回矩阵（或 None）。
+
+    ⚠️ 内部这次 `save_index` **也必须带 name**（审查 P1-2）：
+    漏了就会用"初稿那次算出来的矩阵"覆盖掉全局 `index.npz`。
+    """
+    _pg = _prog(name)
+    _pg["on"] = True
+    _pg["total"] = len(texts)
+    _pg["done"] = 0
     try:
-        vec = embed(texts, batch=batch)
+        vec = embed(texts, batch=batch, name=name)
     finally:
-        _PROGRESS["on"] = False
-        _PROGRESS["done"] = _PROGRESS["total"]
+        _pg["on"] = False
+        _pg["done"] = _pg["total"]
     if vec is None:
         return None
-    save_index(vec, fp=fingerprint(texts))
+    save_index(vec, fp=fingerprint(texts), name=name)
     return vec
 
 # ===== 索引状态 + 懒预热（2026-10-30）=====
 
-_BUILDING = {"on": False}
-_BUILD_STATE = {"ok": None, "err": ""}
+# ⚠️ 这两个是**按 name 分桶**的（审查 P1-2）：全局单例时，初稿那次建索引会把
+# "正在建"的旗标盖到全局头上——两套索引互相判对方在跑，谁都建不完。
+_BUILDING: dict[str, bool] = {}
+_BUILD_STATE: dict[str, dict] = {}
 
 
-def index_status(count=0, fp=""):
+def _bucket(name: str = "") -> str:
+    return str(name or "")
+
+
+def index_status(count=0, fp="", name: str = ""):
     """索引现在什么状态。前端拿它决定按钮灰不灰。"""
+    key = _bucket(name)
     if not ready()["可语义检索"]:
         return {"就绪": False, "建中": False, "可用": False, "段": 0}
-    if _BUILDING["on"]:
+    if _BUILDING.get(key):
         return {"就绪": False, "建中": True, "可用": True,
-                "段": int(count or 0), "进度": progress()}
-    mat = load_index(int(count or 0), fp) if count else None
+                "段": int(count or 0), "进度": progress(name)}
+    mat = load_index(int(count or 0), fp, name) if count else None
     return {"就绪": mat is not None, "建中": False, "可用": True, "段": int(count or 0)}
 
 
@@ -414,13 +445,13 @@ def _lower_self_priority():
         return False
 
 
-def start_build(texts, count=0, fp=""):
-    """开一个后台线程建索引。**已在建就不重复开**。"""
-    if _BUILDING["on"]:
+def start_build(texts, count=0, fp="", name: str = ""):
+    """开一个后台线程建索引。**已在建就不重复开**（按 name 各判各的）。"""
+    key = _bucket(name)
+    if _BUILDING.get(key):
         return False
-    _BUILDING["on"] = True
-    _BUILD_STATE["ok"] = None
-    _BUILD_STATE["err"] = ""
+    _BUILDING[key] = True
+    _BUILD_STATE[key] = {"ok": None, "err": ""}
 
     def _run():
         import time as _t
@@ -428,17 +459,21 @@ def start_build(texts, count=0, fp=""):
 
         t0 = _t.time()
         try:
-            vec = build_index(texts)
-            _BUILD_STATE["ok"] = vec is not None and save_index(vec, fp=fp)
-            if not _BUILD_STATE["ok"]:
-                _BUILD_STATE["err"] = "build/save 失败"
+            # ⚠️ 这里的 `build_index` 与**第二次** `save_index` 都必须带 name：
+            # 原实现 `build_index(texts)` 内部自己存一次、然后外面再存一次，两次都不带 name 时
+            # 初稿那一趟会**覆盖全局索引**（审查 P1-2 点出的正是这处）。
+            vec = build_index(texts, name=name)
+            _BUILD_STATE[key]["ok"] = vec is not None and save_index(vec, fp=fp, name=name)
+            if not _BUILD_STATE[key]["ok"]:
+                _BUILD_STATE[key]["err"] = "build/save 失败"
         except Exception as e:  # noqa: BLE001
-            _BUILD_STATE["ok"] = False
-            _BUILD_STATE["err"] = "%s: %s" % (type(e).__name__, e)
+            _BUILD_STATE[key]["ok"] = False
+            _BUILD_STATE[key]["err"] = "%s: %s" % (type(e).__name__, e)
         finally:
-            _BUILDING["on"] = False
-            _BUILD_STATE["secs"] = round(_t.time() - t0, 1)
+            _BUILDING[key] = False
+            _BUILD_STATE[key]["secs"] = round(_t.time() - t0, 1)
 
-    th = threading.Thread(target=_run, name="loom-embed-build", daemon=True)
+    th = threading.Thread(target=_run, name=f"loom-embed-build{'-' + name if name else ''}",
+                          daemon=True)
     th.start()
     return True

@@ -2,7 +2,7 @@ from loom.partner import run_turn
 from conftest import ScriptedBackend
 
 
-def test_speech_does_not_mask_unparsed_tool(project):
+def test_speech_does_not_mask_unparsed_tool(project, quiet_mode):
     backend = ScriptedBackend([
         "我来提一张卡。\n用:不存在的提案工具\n内容:一个候选",
         "用:提设定\n落点:外置大脑/设定集/00-立项.md#分区\n内容:玄幻",

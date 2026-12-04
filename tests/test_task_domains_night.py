@@ -83,7 +83,7 @@ def test_专家对话_计划段折叠进状态并发plan_updated(project):
     assert any(e.get("t") == "plan_updated" for e in evs), "应发 plan_updated 事件"
 
 
-def test_专家对话_候选卡出置waiting_author(project):
+def test_专家对话_候选卡出置waiting_author(project, quiet_mode):
     """§10 生命周期行:候选提出仍待决。"""
     evs, emit = _collector()
     # 文本协议里「提设定」出候选卡 → run 收尾置 waiting_author
@@ -176,7 +176,7 @@ def test_六棒工序投影按实际STEPS(project):
 
 
 # ── S3 决策承接 ───────────────────────────────────────────────────────────
-def test_接受候选关联原任务并只续一轮(project):
+def test_接受候选关联原任务并只续一轮(project, quiet_mode):
     """§10 作者决策行:专家候选接受记录虽来自伙伴流水仍更新原任务;重复接受去重。"""
     from loom import usecases
     evs, emit = _collector()

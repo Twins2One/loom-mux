@@ -976,6 +976,8 @@ body.nav-side-on .nav-ball { display: none; }
   animation: pc-spin 0.7s linear infinite; }
 @keyframes pc-spin { to { transform: rotate(360deg); } }
 .pc-tool-done { font-size: var(--fs-xs); color: var(--text-soft); padding: 1px 4px; }
+/* 落库这类写盘动作失败时同工具行一样标红（2026-11-16：落盘提示改成与工具调用同款） */
+.pc-tool-done.err { color: var(--danger); }
 .pc-stopped { text-align: center; font-size: var(--fs-xs); color: var(--text-mute);
   font-style: italic; padding: 2px 0; }
 .pc-proposal.pc-proposal-moot { opacity: .55; }   /* FB-B 模型A:同轮兄弟候选已落盘,本卡变灰 */
@@ -988,9 +990,24 @@ body.nav-side-on .nav-ball { display: none; }
 .pc-proposal-badge { position: absolute; top: -9px; left: 10px; background: var(--seal);
   color: var(--text-on-accent); font-size: var(--fs-caption); font-weight: 700;
   padding: 1px 8px; border-radius: var(--radius-pill); }
+/* 2026-11-17 §6.2：候选卡右上角的提交人头像（角标留在左上，头像只回答「谁提的」）。
+   头像压在卡顶边右上角；卡上留出一点上内边距，避免落点行/旧值行压到头像。 */
+.pc-proposal { padding-top: calc(var(--space-3) + 6px); }
+.pc-proposal-ava { position: absolute; top: -10px; right: 10px; width: 26px; height: 26px;
+  border-radius: 50%; object-fit: cover; border: 1.5px solid var(--seal-line); background: var(--surface); }
+.pc-proposal-ava-fb { position: absolute; top: -10px; right: 10px; width: 26px; height: 26px;
+  border-radius: 50%; border: 1.5px solid var(--seal-line); background: var(--surface);
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12px; color: var(--seal-ink); font-weight: 700; }
 .pc-proposal-slot { font-size: var(--fs-xs); color: var(--seal-ink); font-weight: 700; margin-bottom: 4px; }
 .pc-proposal-before { font-size: var(--fs-xs); color: var(--text-mute); margin-bottom: 6px; }
 .pc-proposal-content { font-size: var(--fs-sm); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+/* 2026-11-17 §4.5-5：候选卡上的自检结果（review）。clean 不画，只画 mismatch/failed。 */
+.pc-review { margin-top: 6px; font-size: var(--fs-xs); line-height: 1.5;
+  padding: 5px 8px; border-radius: var(--radius-sm); border: 1px solid var(--line);
+  color: var(--text-soft); background: var(--bg-sunken); white-space: pre-wrap; word-break: break-word; }
+.pc-review.pc-review-bad { border-color: var(--warning); color: var(--text); background: var(--warning-tint); }
+.pc-review.pc-review-warn { border-color: var(--line-strong); color: var(--text-mute); }
 /* 2026-10-23:候选卡上的「附言」——模型要说给作者听、但**没有**写进设定的那段。
    故意弱化,免得作者把它当成将要落盘的内容。 */
 /* 2026-11-12（用户第 11 条 + 一处真缺陷）：候选卡上的灰色小字**不显示**。

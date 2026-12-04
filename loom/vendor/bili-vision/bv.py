@@ -50,8 +50,38 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 # ---------------------------------------------------------------- 小工具
 
+# 进程内日志回调（0.9.0-beta G-1 / 2026-11-17）：
+# 本 CLI 的阶段日志原来只走 stderr，而宿主的主路径是**同进程内调用** `_bv_inproc`，
+# 那里把 stderr 换成一次性 StringIO 丢弃 ⇒ 一条阶段行都传不出去，界面只能干等。
+# 现在给 log() 留一个可选回调：宿主装它、逐行转成 status 事件；不装 = 行为与以前逐字一致。
+_LOG_SINK = None
+
+# 转写进度上报节奏（2026-11-23 T17）：每 N 段或每约 M 秒音频打一行，**先到者为准**。
+# 31 分钟音轨约 1448 段——每段都打会刷屏；每 20 秒音频打一次在大视频上是几十行，够用。
+_ASR_LOG_EVERY_SEGS = 50
+_ASR_LOG_EVERY_SEC = 20.0
+
+
+def set_log_sink(fn):
+    """挂/摘一个进程内日志回调。返回**旧值**，便于调用方用完复原。
+
+    fn(msg: str) -> None；None = 摘掉。回调里出的任何异常都被吞掉——
+    它是附赠的进度通道，坏掉绝不许影响取稿本身。
+    """
+    global _LOG_SINK
+    old = _LOG_SINK
+    _LOG_SINK = fn
+    return old
+
+
 def log(msg: str) -> None:
     print(msg, file=sys.stderr, flush=True)
+    sink = _LOG_SINK
+    if sink is not None:
+        try:
+            sink(str(msg))
+        except Exception:      # noqa: BLE001 - 进度回调坏了不影响取稿
+            pass
 
 
 def find_ffmpeg() -> str:
@@ -435,6 +465,35 @@ def _decode_audio(path: Path, sr: int = 16000):
     return np.concatenate(chunks).astype("float32")
 
 
+def _collect_segments(segs, total_sec: float = 0.0) -> list[dict]:
+    """把生成器 `segs` 边消费边报进度，返回 `out`（形状与旧实现逐字一致）。
+
+    2026-11-23（T17）：原来这里是一行 list 推导 `out = [... for s in segs ...]`，
+    而 `segs` 是生成器（faster-whisper 边解码边产出），**循环体里没有任何 log()**。
+    于是转写多久、界面就静默多久——真机实测 31 分钟音轨在 CPU `small/int8` 上要 881 秒，
+    而这 873.8 秒里 bv.py 一个字都没吐（`7.80s → 881.60s`），前端看门狗（videoIdle=600s）
+    会把还在正常干活的取稿掐掉。抽成这个函数是为了能用一个假生成器直接测它。
+    """
+    out: list[dict] = []
+    last_seg = 0
+    last_sec = 0.0
+    for s in segs:
+        txt = (s.text or "").strip()
+        if not txt:
+            continue
+        out.append({"start": round(s.start, 2), "end": round(s.end, 2), "text": txt})
+        cur = float(s.end or 0.0)
+        if (len(out) - last_seg >= _ASR_LOG_EVERY_SEGS
+                or cur - last_sec >= _ASR_LOG_EVERY_SEC):
+            last_seg = len(out)
+            last_sec = cur
+            if total_sec > 0:
+                log(f"转写进度：已到 {cur:.1f}/{total_sec:.1f}s，已 {len(out)} 段")
+            else:
+                log(f"转写进度：已到 {cur:.1f}s，已 {len(out)} 段")
+    return out
+
+
 def transcribe(audio: Path, title: str = "") -> list[dict]:
     # 模型默认从 hf-mirror 拉（国内直连 huggingface 基本不通）。
     # 海外网络请自己设 HF_ENDPOINT=https://huggingface.co
@@ -465,10 +524,12 @@ def transcribe(audio: Path, title: str = "") -> list[dict]:
 
     try:
         pcm = _decode_audio(audio)
-        log(f"音轨解码完成：{len(pcm) / 16000:.1f}s")
+        total_sec = len(pcm) / 16000.0
+        log(f"音轨解码完成：{total_sec:.1f}s")
         source = pcm if len(pcm) else str(audio)
     except Exception as e:
         log(f"PyAV 解码失败，退回直接传路径: {e}")
+        total_sec = 0.0
         source = str(audio)
     segs, _ = m.transcribe(
         source,
@@ -476,8 +537,11 @@ def transcribe(audio: Path, title: str = "") -> list[dict]:
         initial_prompt=title or None,   # 用标题当提示，专名/数字错得少
         vad_filter=False,               # 音乐/歌声视频必须关，否则 0 段
     )
-    out = [{"start": round(s.start, 2), "end": round(s.end, 2),
-            "text": s.text.strip()} for s in segs if s.text.strip()]
+    # 2026-11-23（T17）：**边消费边报进度**（实现在 `_collect_segments`，抽出来是为了能被
+    # 一个假生成器直接测）。原来是一行 list 推导，循环体里没有 log()，于是转写多久界面就
+    # 静默多久。`out` 的形状与「转写完成：N 段」的措辞一个字都没变 ——
+    # 下游 `loom/study/video.py::_rescue_via_text` 是按 `[x-y s asr]` 前缀切正文的。
+    out = _collect_segments(segs, total_sec)
     log(f"转写完成：{len(out)} 段")
     return out
 

@@ -12,7 +12,7 @@
   2. 库不可读 + 速记本为空 ⇒ 「没有可导出的记忆数据」，不产空包
   3. 导出失败（文件为空）⇒ 红字原因 + 已写入清单，不静默
   4. 导出只读 ⇒ 不写书、不写库（源文件/库字节不变、无 corrupt 文件）
-- 附加：需求裁定 1 增量窗口（重建期间新增 ⇒ 提示二次重建，不自动合并）；
+- 附加：总工裁定 1 增量窗口（重建期间新增 ⇒ 提示二次重建，不自动合并）；
   端点层 TestClient（rebuild start/status、export）。
 
 口径：函数级 + 进程内 TestClient（base_url=http://127.0.0.1:8611、tmp 书根、
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 import pathlib
+import threading
 import time
 
 import pytest
@@ -102,7 +103,7 @@ def _add_entry(book, role, body):
 def _corrupt_db(settle: float = 5.0):
     """把库文件写成非 SQLite 内容（模拟库级损坏）。
 
-    两步（2026-11-13 需求方 审查记录 批准的计划第 1 条）：
+    两步（2026-11-13 总工 xst-mwedr4ys-qxvy8c 批准的计划第 1 条）：
     1. 先建一个**正常** sqlite（`_connect` 建表 + 插 1 条占位，close 时 checkpoint）：
        文件「早已存在」且被 AV 扫过一遍，不是「全新文件」；
     2. 再原地覆盖为非 sqlite 字节。
@@ -179,14 +180,23 @@ def _wait_rebuild(timeout=30.0):
     return mr.rebuild_status()
 
 
-def _slow_embed(monkeypatch, sleep_s):
-    """让 embed 首次调用 sleep（制造重建中途窗口），之后正常算向量。"""
+def _slow_embed(monkeypatch, sleep_s, entered=None):
+    """让 embed 首次调用 sleep（制造重建中途窗口），之后正常算向量。
+
+    `entered`（可选）：传入一个 `threading.Event`，首次 embed **进入 sleep 之前**就 set。
+    这是给测试用的确定性信号 —— 原来靠 `time.sleep(0.3)` 赌「重建线程已经进到 embed」，
+    慢机器/高并发下赌输就会把「期间新增」那条算进初始快照，
+    导致 `期间新增=0`（CI ubuntu-latest 实测偶发失败，本地单跑 3 次全过）。
+    改为等事件，不再依赖墙钟时间。
+    """
     import numpy as np
     state = {"n": 0}
 
     def slow(texts, batch=16):
         state["n"] += 1
         if state["n"] == 1:
+            if entered is not None:
+                entered.set()      # 先告诉测试「窗口已打开」，再睡
             time.sleep(sleep_s)
         out = []
         for t in (texts or []):
@@ -304,7 +314,7 @@ def test_22_3_重建失败旧库保留有原因(book, semantic, monkeypatch):
 
 
 def test_P2_abort_先清理再置状态_且清理失败留原因(book, semantic, monkeypatch):
-    """P2 (审查记录): status 可见必须晚于清理完成；清理失败必须留可见原因。
+    """P2 (xst-mwehx2az-3vq6c7): status 可见必须晚于清理完成；清理失败必须留可见原因。
 
     确定性钉死（不靠 AV 时序、不掩盖成 skip）：注入 embed 失败触发 `_abort`，并包
     Path.unlink 记录顺序 + 抛异常。status 首次可见时，order 必须已含 "end"（清理已
@@ -361,7 +371,7 @@ def test_22_4_速记本为空不伪造成功(book, semantic):
 
 
 def test_22_增量窗口提示二次重建(book, semantic, monkeypatch):
-    """需求裁定 1：重建期间新增条目 ⇒ 提示「新增 X 条，建议再点一次重建」，不自动合并。
+    """总工裁定 1：重建期间新增条目 ⇒ 提示「新增 X 条，建议再点一次重建」，不自动合并。
 
     **不 corrupt 库**：增量窗口对任何重建都适用（期间速记本新写 ⇒ 没被快照索引），
     不需要损坏库做前提。不 corrupt 也绕开 Windows Defender 对「刚写 corrupt 文件」
@@ -371,9 +381,13 @@ def test_22_增量窗口提示二次重建(book, semantic, monkeypatch):
     _add_entry(book, "设定师", "顾明怕水，这是他的核心设定之一，贯穿全书。")
     _add_entry(book, "大纲师", "第一卷主线是顾明从怕水到克服恐惧的成长弧线。")
 
-    _slow_embed(monkeypatch, 0.8)   # 首次 embed sleep 0.8s ⇒ 重建期间有窗口
+    # 确定性等窗口：首次 embed 进入 sleep 之前会 set 这个事件。
+    # 原来是 time.sleep(0.3) 赌「线程已进 embed」——慢机器/CI 高并发下赌输，
+    # 新增条目被算进初始快照 ⇒ 期间新增=0（ubuntu-latest 实测偶发失败）。
+    entered = threading.Event()
+    _slow_embed(monkeypatch, 0.8, entered=entered)
     mr.rebuild_index(str(book))
-    time.sleep(0.3)                 # 等重建线程进入 embed sleep
+    assert entered.wait(timeout=30.0), "30s 内重建线程没进 embed —— 重建可能根本没启动"
     # 重建期间新增一条（不在快照 S0 里）
     _add_entry(book, "编辑总监", "第三卷高潮对决的场地设在顾明最恐惧的深水礁区。")
     st = _wait_rebuild(timeout=40.0)

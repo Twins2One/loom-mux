@@ -68,25 +68,40 @@ def apply_rewrites(project_root: Path, chapter_n: int, new_content: str,
         seen.add(old)
         todo.append((old, new))
     missed: list[str] = []
-    applied = 0
+    landed: list[tuple[str, str]] = []   # 正文里**真的替换成功**的那些(快照只同步这些)
     body = new_content
     for old, new in todo:
         if old in body:
             body = body.replace(old, new, 1)
-            applied += 1
+            landed.append((old, new))
         else:
             missed.append(old)
+    applied = len(landed)
 
     snapshot_chapter(project_root, chapter_rel(chapter_n))  # 应用前留一版,误替换可整章回滚
     atomic_write_text(out, body.rstrip() + "\n")
     snap_state = "surgical"
     if snap.exists():
         s = snap.read_text(encoding="utf-8")
-        # 全部旧段都还在快照里 → 逐条精准替换(其余手改部分仍是原 AI 版,learn 照常看见你的手改);
-        # 有任何一条不在(你刚手改过这段)→ 退化为整章作新 AI 基线(只丢信号,不污染)。
-        if todo and all(old in s for old, _ in todo):
+        # 快照同步的口径(2026-12-05 修 P1):
+        # 只同步**正文里真的替换成功**的那些(`landed`),不是全部 `todo`。
+        #
+        # 旧写法的缺陷(实测复现):条件写的是 `all(old in s for old, _ in todo)`,
+        # 只看「快照里有没有」,**没看「正文里改成功没有」**。于是
+        # 「AI 想改第 2 句、而作者已经手改了第 2 句」时:
+        #   正文里 `old` 找不到 ⇒ applied=0、missed 有值(正文一个字没动);
+        #   但快照里 `old` 还在 ⇒ 走 surgical 分支,把快照那句换成 AI 新句。
+        # 结果两边脱节:作者的「我手改的」从快照里消失,下次 learn 会把它当 AI 原文
+        # ⇒ 直接动摇「指纹只学作者改动」这条红线的可验证性(`missed` 只是告诉了作者,
+        # 数据已经改坏了)。所以这里改成只同步 `landed`。
+        #
+        # 二分口径保留不变:
+        # - `landed` 全都还在快照里 → 逐条精准替换(其余手改部分仍是原 AI 版,learn 照常看见你的手改);
+        # - 有任何一条 landed 不在快照里(作者手改过那段) → 退化为整章作新 AI 基线
+        #   (只丢 learn 信号,不污染 —— ADR-0001)。
+        if landed and all(old in s for old, _ in landed):
             s2 = s
-            for old, new in todo:
+            for old, new in landed:
                 s2 = s2.replace(old, new, 1)
         else:
             s2 = body.rstrip() + "\n"

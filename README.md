@@ -25,6 +25,9 @@
 
 </div>
 
+> **English:** Loom is a local-first AI novel-writing workbench — a study room for drafts and references, a navigator that grounds each book's foundation, a think-tank of role agents, and a loom that weaves preparation into prose. Desktop client (Python + PyWebView); your manuscripts stay on your disk unless you call your own model.
+> *Keywords: ai writing, novel, fiction, local-first, pywebview, llm, chinese novel.*
+
 ---
 
 > Loom 基于 [WadeZhao23/loom-novel](https://github.com/WadeZhao23/loom-novel)（MIT）重构。

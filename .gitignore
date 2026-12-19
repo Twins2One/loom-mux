@@ -21,3 +21,9 @@ loom/webui/fonts/*.ttf
 
 # eval Generation suite 运行产物(手动/定时跑,不进版本库)
 evals/runs/
+
+# 大件原件不入仓（GitHub 100MB 线＋上行 450KB/s 单连接被掐）：parts 入仓、原件由 packaging/reassemble_vendor.py 拼出
+vendor/whisper/model.bin
+vendor/embed/model.onnx
+vendor/ffmpeg/ffmpeg.exe
+vendor/ffmpeg/ffprobe.exe

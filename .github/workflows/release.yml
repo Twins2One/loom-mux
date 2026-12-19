@@ -51,6 +51,10 @@ jobs:
           # spec _ext_libs 硬需窗口外置依赖（pythonnet/clr_loader），缺则 PyInstaller 当场 SystemExit。
           # 3.1.0 与 clr_loader==0.3.1 配对（pythonnet 3.1.0 的 requires_dist）；本地 py312site 是 0.2.6，差一位记在台账。
           pip install pythonnet==3.1.0 clr-loader==0.3.1
+          # 听写链＋数据依赖：2026-12-20 起 spec 对 collect 缺失当场 SystemExit ⇒ 不装则两 build 棒死。
+          pip install faster-whisper==1.2.1 ctranslate2==4.8.4 onnxruntime==1.31.1 av==19.0.2 tokenizers==0.23.3 huggingface-hub==2.4.0 pillow==13.0.0 rapidocr-onnxruntime==1.4.4 psutil uvicorn==0.58.0 pandas lxml
+      - name: vendor 拼装（parts→原件；CI 无 >100MB 单文件）
+        run: python packaging/reassemble_vendor.py
       - name: PyInstaller 打包(.app)
         run: pyinstaller --noconfirm --clean packaging/loom.spec
       - name: 压成 zip(-y 保留 .app 符号链接)
@@ -77,6 +81,10 @@ jobs:
           # spec _ext_libs 硬需窗口外置依赖（pythonnet/clr_loader），缺则 PyInstaller 当场 SystemExit。
           # 3.1.0 与 clr_loader==0.3.1 配对（pythonnet 3.1.0 的 requires_dist）；本地 py312site 是 0.2.6，差一位记在台账。
           pip install pythonnet==3.1.0 clr-loader==0.3.1
+          # 听写链＋数据依赖：2026-12-20 起 spec 对 collect 缺失当场 SystemExit ⇒ 不装则两 build 棒死。
+          pip install faster-whisper==1.2.1 ctranslate2==4.8.4 onnxruntime==1.31.1 av==19.0.2 tokenizers==0.23.3 huggingface-hub==2.4.0 pillow==13.0.0 rapidocr-onnxruntime==1.4.4 psutil uvicorn==0.58.0 pandas lxml
+      - name: vendor 拼装（parts→原件；CI 无 >100MB 单文件）
+        run: python packaging/reassemble_vendor.py
       - name: PyInstaller 打包(.exe 文件夹)
         run: pyinstaller --noconfirm --clean packaging/loom.spec
       - name: 冒烟 —— 真启动一次 exe,确认不闪退

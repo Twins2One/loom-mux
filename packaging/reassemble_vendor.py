@@ -30,6 +30,7 @@ def main():
         want = sum(os.path.getsize(p) for p in ps)
         if os.path.exists(dst) and os.path.getsize(dst) == want:
             continue
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
         with open(dst, "wb") as out:
             for p in ps:
                 with open(p, "rb") as f:

@@ -46,6 +46,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dist]"
+          # spec _ext_libs 硬需窗口外置依赖（pythonnet/clr_loader），缺则 PyInstaller 当场 SystemExit。
+          # 3.1.0 与 clr_loader==0.3.1 配对（pythonnet 3.1.0 的 requires_dist）；本地 py312site 是 0.2.6，差一位记在台账。
+          pip install pythonnet==3.1.0 clr-loader==0.3.1
       - name: PyInstaller 打包(.app)
         run: pyinstaller --noconfirm --clean packaging/loom.spec
       - name: 压成 zip(-y 保留 .app 符号链接)
@@ -67,6 +70,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dist]"
+          # spec _ext_libs 硬需窗口外置依赖（pythonnet/clr_loader），缺则 PyInstaller 当场 SystemExit。
+          # 3.1.0 与 clr_loader==0.3.1 配对（pythonnet 3.1.0 的 requires_dist）；本地 py312site 是 0.2.6，差一位记在台账。
+          pip install pythonnet==3.1.0 clr-loader==0.3.1
       - name: PyInstaller 打包(.exe 文件夹)
         run: pyinstaller --noconfirm --clean packaging/loom.spec
       - name: 冒烟 —— 真启动一次 exe,确认不闪退

@@ -11,10 +11,10 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # loom-release
 PARTS = os.path.join(ROOT, "vendor", "parts")
 MAP = {
-    "whisper/model.bin": "whisper-model.bin",
-    "embed/model.onnx": "embed-model.onnx",
-    "ffmpeg/ffmpeg.exe": "ffmpeg-ffmpeg.exe",
-    "ffmpeg/ffprobe.exe": "ffmpeg-ffprobe.exe",
+    "whisper/model.bin": "vendor-whisper-model.bin",
+    "embed/model.onnx": "vendor-embed-model.onnx",
+    "ffmpeg/ffmpeg.exe": "vendor-ffmpeg-ffmpeg.exe",
+    "ffmpeg/ffprobe.exe": "vendor-ffmpeg-ffprobe.exe",
 }
 
 
@@ -24,7 +24,9 @@ def main():
         dst = os.path.join(ROOT, "vendor", rel)
         ps = sorted(glob.glob(os.path.join(PARTS, prefix + ".p*")))
         if not ps:
-            continue
+            if os.path.exists(dst):
+                continue
+            raise SystemExit("!! parts 缺：%s（glob %s*.p* 空）" % (rel, prefix))
         want = sum(os.path.getsize(p) for p in ps)
         if os.path.exists(dst) and os.path.getsize(dst) == want:
             continue

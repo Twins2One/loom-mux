@@ -48,7 +48,11 @@ for pkg in ("uvicorn", "webview"):
 # 为什么必须自带:本机那套 faster-whisper 的解码走 PyAV,而 PyAV 19.x 与 faster-whisper
 # 1.2.1 撞关键字(metadata_errors),任何没字幕的视频都转不出字。Loom 改成自己用 ffmpeg
 # 解成 16k 裸流 + numpy 喂模型(见 loom/study/asr.py),所以 ffmpeg/ffprobe 与模型要进包。
-VENDOR = os.path.join(os.path.dirname(PROJECT_ROOT), "vendor")
+# 2026-12-20：两种仓布局并存——loom-dev/src 布局 vendor 在上一级（loom-dev\vendor），
+# loom-release 布局 vendor 在本根。取先存在者；都不在则下面 _vmissing 当场 SystemExit。
+_cand_v = [os.path.join(PROJECT_ROOT, "vendor"),
+           os.path.join(os.path.dirname(PROJECT_ROOT), "vendor")]
+VENDOR = next((p for p in _cand_v if os.path.isdir(p)), _cand_v[0])
 #2026-10-30（0.8.3）：把 embed 也带上——语义检索的 ONNX 向量模型（约266 MB）。
 #不带它的话，安装版里语义检索会报“缺向量模型”然后静默退回纯字面。
 #2026-10-31（作者裁定「B站下载层必须纳入包内」）：bv.py 也收进包。
@@ -57,10 +61,11 @@ for _sub in ("ffmpeg", "whisper", "embed", "bili-vision"):
     _p = os.path.join(VENDOR, _sub)
     if os.path.isdir(_p):
         datas.append((_p, "loom/vendor/" + _sub))
-if not os.path.isdir(os.path.join(VENDOR, "whisper")):
-    print("!! 警告:没有 vendor/whisper,打出来的包转写能力为空(只有字幕能取稿)")
-if not os.path.isdir(os.path.join(VENDOR, "embed")):
-    print("!! 警告:没有 vendor/embed,打出来的包没有语义检索(退回纯字面)")
+# 2026-12-20 先生裁「打包版不得静默降级」⇒ vendor 缺＝当场 SystemExit（原为警告续打）。
+_vmissing = [s for s in ("ffmpeg", "whisper", "embed", "bili-vision")
+             if not os.path.isdir(os.path.join(VENDOR, s))]
+if _vmissing:
+    raise SystemExit("!! vendor 缺 %s ⇒ 转写/语义检索/B站下载能力为空" % ",".join(_vmissing))
 
 for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "tokenizers",
             "numpy", "av", "huggingface_hub",
@@ -70,9 +75,8 @@ for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "tokenizers",
             "PIL", "rapidocr_onnxruntime", "psutil"):
     try:
         d, b, h = collect_all(pkg)
-    except Exception as _e:  # 缺哪个就少哪块能力,别让打包当场失败
-        print("!! 听写依赖缺失:%s(%s)" % (pkg, _e))
-        continue
+    except Exception as _e:  # 2026-12-20 先生裁「不得静默降级」⇒ 缺＝当场 SystemExit（原为警告续打）
+        raise SystemExit("!! 听写依赖缺失:%s(%s)" % (pkg, _e))
     datas += d
     binaries += b
     hiddenimports += h

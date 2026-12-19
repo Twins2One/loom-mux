@@ -37,6 +37,8 @@ jobs:
   build-mac:
     needs: test
     runs-on: macos-latest
+    env:
+      PYTHONUTF8: "1"           # spec 的 !! 警告 print 在 cp1252 控制台会 UnicodeEncodeError（与 test 棒同口径）
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,6 +63,8 @@ jobs:
   build-windows:
     needs: test
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"           # 同上：windows runner 默认 cp1252，spec 的中文 print 会炸
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

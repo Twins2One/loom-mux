@@ -130,6 +130,15 @@ jobs:
         with:
           path: art
           merge-multiple: true
+      - name: 附「更新日志.md」资产（缺则警告跳过、不红）
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          CL=$(ls docs/更新日志-"$VER"-*.md 2>/dev/null | head -n1)
+          if [ -n "$CL" ]; then
+            cp "$CL" "art/更新日志-$VER.md"; echo "== changelog 已附: $CL =="
+          else
+            echo "::warning::未找到 docs/更新日志-$VER-*.md，本 Release 不带 更新日志.md"
+          fi
       - name: 创建 / 更新 Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,8 +149,12 @@ jobs:
           awk -v h="## $VER 有什么" '$0==h{p=1} p&&/^## /&&$0!=h{exit} p{print}' \
             packaging/release-notes.md > release-body.md
           [ -s release-body.md ] || cp packaging/release-notes.md release-body.md   # 兜底:没匹配到用全文
-          gh release create "$GITHUB_REF_NAME" art/*.zip \
+          # 手册 §五第 101 行:包根四件 = Loom/ + 使用说明.txt + THIRD-PARTY.txt + 更新日志.md。
+          # zip 由 build 两棒产出,changelog 由此棒附上;缺 changelog 时只警告、不改 glob 以免红。
+          ASSETS="art/*.zip"
+          [ -f "art/更新日志-$VER.md" ] && ASSETS="$ASSETS art/更新日志-$VER.md"
+          gh release create "$GITHUB_REF_NAME" $ASSETS \
             --repo "$GITHUB_REPOSITORY" \
             --title "Loom $GITHUB_REF_NAME" \
             --notes-file release-body.md \
-          || gh release upload "$GITHUB_REF_NAME" art/*.zip --repo "$GITHUB_REPOSITORY" --clobber
+          || gh release upload "$GITHUB_REF_NAME" $ASSETS --repo "$GITHUB_REPOSITORY" --clobber

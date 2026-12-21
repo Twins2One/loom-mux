@@ -38,10 +38,11 @@ bash packaging/build.sh
 应用是**本地优先**的:书和写作指纹都存在用户本地,Loom 自身不收集/不上传(AI 生成时才把上下文发给用户所选模型),所以你**没有任何服务器/存储成本**。分发就是把产物压个包挂出去:
 
 ```bash
+# 命名约定：Loom-mux-<ver>-{mac,win}.zip（ver 去 v 前缀）；CI 已按此产出，手压时照同名校验。
 # Mac
-cd dist && zip -r -y Loom-mac.zip Loom.app
+cd dist && zip -r -y "Loom-mux-$VER-mac.zip" Loom.app
 # Windows
-#   把 dist/Loom 整个文件夹压成 Loom-win.zip
+#   把 dist/Loom 整个文件夹压成 Loom-mux-$VER-win.zip
 ```
 
 挂到 GitHub Releases 即可。

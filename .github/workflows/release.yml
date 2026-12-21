@@ -59,11 +59,14 @@ jobs:
       - name: PyInstaller 打包(.app)
         run: pyinstaller --noconfirm --clean packaging/loom.spec
       - name: 压成 zip(-y 保留 .app 符号链接)
-        run: cd dist && zip -r -y Loom-mac.zip Loom.app
+        # 命名约定：Loom-mux-<ver>-{mac,win}.zip（ver 去 v 前缀）；CI 从约定，不改约定。
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          cd dist && zip -r -y "Loom-mux-$VER-mac.zip" Loom.app
       - uses: actions/upload-artifact@v4
         with:
           name: loom-mac
-          path: dist/Loom-mac.zip
+          path: dist/Loom-mux-*-mac.zip
 
   build-windows:
     needs: test
@@ -112,11 +115,14 @@ jobs:
           $p.Kill()
       - name: 压成 zip
         shell: pwsh
-        run: Compress-Archive -Path dist/Loom -DestinationPath Loom-win.zip
+        # 命名约定：Loom-mux-<ver>-{mac,win}.zip（ver 去 v 前缀）。
+        run: |
+          $VER = $env:GITHUB_REF_NAME.TrimStart('v')
+          Compress-Archive -Path dist/Loom -DestinationPath "Loom-mux-$VER-win.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: loom-win
-          path: Loom-win.zip
+          path: Loom-mux-*-win.zip
 
   release:
     needs: [build-mac, build-windows]

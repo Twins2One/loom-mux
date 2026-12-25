@@ -12,7 +12,7 @@
   2. 库不可读 + 速记本为空 ⇒ 「没有可导出的记忆数据」，不产空包
   3. 导出失败（文件为空）⇒ 红字原因 + 已写入清单，不静默
   4. 导出只读 ⇒ 不写书、不写库（源文件/库字节不变、无 corrupt 文件）
-- 附加：需求裁定 1 增量窗口（重建期间新增 ⇒ 提示二次重建，不自动合并）；
+- 附加：总工裁定 1 增量窗口（重建期间新增 ⇒ 提示二次重建，不自动合并）；
   端点层 TestClient（rebuild start/status、export）。
 
 口径：函数级 + 进程内 TestClient（base_url=http://127.0.0.1:8611、tmp 书根、
@@ -103,7 +103,7 @@ def _add_entry(book, role, body):
 def _corrupt_db(settle: float = 5.0):
     """把库文件写成非 SQLite 内容（模拟库级损坏）。
 
-    两步（2026-11-13 需求方 审查记录 批准的计划第 1 条）：
+    两步（2026-11-13 总工 xst-mwedr4ys-qxvy8c 批准的计划第 1 条）：
     1. 先建一个**正常** sqlite（`_connect` 建表 + 插 1 条占位，close 时 checkpoint）：
        文件「早已存在」且被 AV 扫过一遍，不是「全新文件」；
     2. 再原地覆盖为非 sqlite 字节。
@@ -314,7 +314,7 @@ def test_22_3_重建失败旧库保留有原因(book, semantic, monkeypatch):
 
 
 def test_P2_abort_先清理再置状态_且清理失败留原因(book, semantic, monkeypatch):
-    """P2 (审查记录): status 可见必须晚于清理完成；清理失败必须留可见原因。
+    """P2 (xst-mwehx2az-3vq6c7): status 可见必须晚于清理完成；清理失败必须留可见原因。
 
     确定性钉死（不靠 AV 时序、不掩盖成 skip）：注入 embed 失败触发 `_abort`，并包
     Path.unlink 记录顺序 + 抛异常。status 首次可见时，order 必须已含 "end"（清理已
@@ -371,7 +371,7 @@ def test_22_4_速记本为空不伪造成功(book, semantic):
 
 
 def test_22_增量窗口提示二次重建(book, semantic, monkeypatch):
-    """需求裁定 1：重建期间新增条目 ⇒ 提示「新增 X 条，建议再点一次重建」，不自动合并。
+    """总工裁定 1：重建期间新增条目 ⇒ 提示「新增 X 条，建议再点一次重建」，不自动合并。
 
     **不 corrupt 库**：增量窗口对任何重建都适用（期间速记本新写 ⇒ 没被快照索引），
     不需要损坏库做前提。不 corrupt 也绕开 Windows Defender 对「刚写 corrupt 文件」
@@ -394,6 +394,47 @@ def test_22_增量窗口提示二次重建(book, semantic, monkeypatch):
     assert st["status"] == "done", st
     assert st["期间新增"] >= 1, "须报告重建期间新增条数"
     assert "建议再点一次重建" in st["提示"], st
+
+
+def test_22b_终态快照无撕裂(book, semantic, monkeypatch):
+    """回归钉：status 转终态那一瞬，其余终态字段必须已在同一快照里（20 轮采样）。
+
+    根因＝旧 :256 置 done 早于 :267 写 期间新增 ⇒ 轮询者读到初始 0。修法＝_finish
+    锁内一次写完再置 status。本用例在真重建全程高频采样 rebuild_status()，断言任一
+    终态快照满足不变量：结果非空；done ⇒ 条数为 int。20 轮覆盖竞态窗口。
+    """
+    _add_entry(book, "设定师", "顾明怕水，这是他的核心设定之一，贯穿全书。")
+    _slow_embed(monkeypatch, 0.3)
+    for i in range(20):
+        r = mr.rebuild_index(str(book))
+        assert r.get("ok"), r
+        seen = []
+        t0 = time.time()
+        while time.time() - t0 < 30.0:
+            s = mr.rebuild_status()
+            seen.append(s)
+            if s.get("status") in ("done", "cancelled", "failed"):
+                break
+            time.sleep(0.005)
+        term = [s for s in seen if s.get("status") in ("done", "cancelled", "failed")]
+        assert term, f"第 {i} 轮 30s 内没到终态"
+        for s in term:
+            assert s["结果"] != "", f"第 {i} 轮终态快照缺 结果：{s}"
+            if s["status"] == "done":
+                assert isinstance(s["条数"], int), s
+    assert mr.rebuild_status()["status"] == "done"
+
+
+def test_22c_状态赋值唯一出口():
+    """结构守卫：memory_repair 里 `st["status"] =` 只允许出现在 _finish 内（==1 处）。
+
+    源码扫描型自检（不测自己的常量）：防「又一个终态路径绕过 _finish 直接置 status」
+    这一类复发。换写法使计数变化时本用例红 ⇒ 逼作者重读 :183–184 那条教训。
+    """
+    import inspect
+    src = inspect.getsource(mr)
+    n = src.count('st["status"] =')
+    assert n == 1, f'st["status"] 赋值应只在 _finish 内（实得 {n} 处）'
 
 
 # ── §2.3 导出记忆数据 ─────────────────────────────────────────────────

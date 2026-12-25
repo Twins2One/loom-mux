@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""记忆库修复/抢救（用户裁定②·三按钮之②③；2026-11-12 需求方派单 审查记录）。
+"""记忆库修复/抢救（用户裁定②·三按钮之②③；2026-11-12 总工派单 xst-mwdp1fm3-iioeup）。
 
 定位：**库级损坏**（文件损坏/磁盘错误/schema 不符）的用户可操作途径。
 与 `memory.recover()`（重载向量引擎，按钮①）严格分开——两类故障不共用一个按钮
@@ -16,7 +16,7 @@
   可读⇒附 `索引清单.csv` 标注「来自损坏库，仅供对照」。
 
 落点：桌面 `Loom记忆抢救-<时间戳>`（`LOOM_EXPORT_DESKTOP` 可覆盖，测试用）。
-本轮边界（需求裁定 2）：只做默认桌面，不做自定义目录选择器。
+本轮边界（总工裁定 2）：只做默认桌面，不做自定义目录选择器。
 
 运行数据隔离：库路径经 `memory._db_path()`（`LOOM_HOME/memory/memory.sqlite`）；
 测试用隔离 `LOOM_HOME`（conftest autouse 已指向 tmp），不碰真实 `~/.loom`。
@@ -174,18 +174,30 @@ def _drop_new(newp: Path) -> str:
         return "新库清理失败：%s: %s" % (type(e).__name__, str(e)[:160])
 
 
+def _finish(st: dict, status: str, **fields) -> None:
+    """终态唯一出口：锁内一次写完全部字段，最后置 status。
+
+    与 :183–184 同一条教训（失败路径 2/15 已修：先做完清理再置 status）⇒ 成功／取消
+    路径共用此出口。rebuild_status() 持同一把 _REBUILD_LOCK 取快照 ⇒ 读者要么看见
+    旧快照、要么看见完整终态，不会看见「status=done 而 期间新增 还是初始 0」。
+    """
+    with _REBUILD_LOCK:
+        for k, v in fields.items():
+            st[k] = v
+        st["status"] = status
+
+
 def _work(st: dict, entries: list[tuple[str, str, str, str]]) -> None:
     """重建后台工作线程体。只写新库，绝不碰旧库；取消/失败⇒丢弃新库。"""
     from .study import semantic as _sem
     newp: Path = st["new_path"]
 
     def _abort(reason: str) -> None:
-        # P2 (审查记录): 先完成清理动作，再置 status ⇒ 失败瞬间快照一致，
+        # P2 (xst-mwehx2az-3vq6c7): 先完成清理动作，再置 status ⇒ 失败瞬间快照一致，
         # 轮询者不会看到「failed 但 memory.new.sqlite 还在」（2/15 顺序竞态的真根因）。
         # 清理失败留可见原因，不静默 pass（与裁定②第4项同源）。
         note = _drop_new(newp)
-        st["错误"] = reason + (("; " + note) if note else "")
-        st["status"] = "failed"
+        _finish(st, "failed", 错误=reason + (("; " + note) if note else ""))
 
     try:
         if not _sem.ready().get("可语义检索"):
@@ -197,17 +209,16 @@ def _work(st: dict, entries: list[tuple[str, str, str, str]]) -> None:
         # **不**用空新库替换旧库（替换会清空它），不伪造成功。
         if total == 0:
             note = _drop_new(newp)
-            st["条数"] = 0
-            st["结果"] = "没有可重建的原文（速记本为空）" + (("; " + note) if note else "")
-            st["status"] = "done"
+            _finish(st, "done", 条数=0,
+                    结果="没有可重建的原文（速记本为空）" + (("; " + note) if note else ""))
             return
         done = 0
         for start in range(0, total, _BATCH):
             # 批间查取消：取消⇒新库丢弃、旧库原样
             if st["cancel"].is_set():
                 note = _drop_new(newp)
-                st["结果"] = "已取消：新库已丢弃，旧库原样保留。" + (("; " + note) if note else "")
-                st["status"] = "cancelled"
+                _finish(st, "cancelled",
+                        结果="已取消：新库已丢弃，旧库原样保留。" + (("; " + note) if note else ""))
                 return
             batch = entries[start:start + _BATCH]
             try:
@@ -236,8 +247,8 @@ def _work(st: dict, entries: list[tuple[str, str, str, str]]) -> None:
             # 取消被吞。批后查保证「取消⇒新库丢弃、旧库原样」对任意批大小成立。
             if st["cancel"].is_set():
                 note = _drop_new(newp)
-                st["结果"] = "已取消：新库已丢弃，旧库原样保留。" + (("; " + note) if note else "")
-                st["status"] = "cancelled"
+                _finish(st, "cancelled",
+                        结果="已取消：新库已丢弃，旧库原样保留。" + (("; " + note) if note else ""))
                 return
     except Exception as e:      # noqa: BLE001 - 兜底：任何未预期异常都显式失败
         _abort("重建失败：%s: %s" % (type(e).__name__, str(e)[:160]))
@@ -248,14 +259,12 @@ def _work(st: dict, entries: list[tuple[str, str, str, str]]) -> None:
         _atomic_swap(_mem._db_path(), newp, st["corrupt_path"])
     except Exception as e:      # noqa: BLE001
         note = _drop_new(newp)
-        st["错误"] = "替换失败：%s: %s" % (type(e).__name__, str(e)[:160]) + (("; " + note) if note else "")
-        st["status"] = "failed"
+        _finish(st, "failed",
+                错误="替换失败：%s: %s" % (type(e).__name__, str(e)[:160]) + (("; " + note) if note else ""))
         return
 
     new_total = st["done"]
-    st["status"] = "done"
-    st["条数"] = new_total
-    # 增量窗口（需求裁定 1）：rebuild 快照 S0 条，期间速记本新写 M 条
+    # 增量窗口（总工裁定 1）：rebuild 快照 S0 条，期间速记本新写 M 条
     # （不在快照里、没被索引）。完成时重新 collect 得 S1，added = S1 - S0。
     # 比用 old_count 准：old_count 是旧库条数，损坏库读不到=0 会把快照全算成
     # 「新增」；速记本重新计数才是「期间新写」的真值。
@@ -264,10 +273,9 @@ def _work(st: dict, entries: list[tuple[str, str, str, str]]) -> None:
     except Exception:
         s1 = new_total
     added = s1 - new_total
-    st["期间新增"] = added if added > 0 else 0
-    if added > 0:
-        st["提示"] = "重建期间新增 %d 条，建议再点一次重建" % added
-    st["结果"] = "重建完成：%d 条。旧库已保留为 %s。" % (new_total, st["corrupt_path"].name)
+    _finish(st, "done", 条数=new_total, 期间新增=added if added > 0 else 0,
+            提示=("重建期间新增 %d 条，建议再点一次重建" % added) if added > 0 else "",
+            结果="重建完成：%d 条。旧库已保留为 %s。" % (new_total, st["corrupt_path"].name))
 
 
 def _insert_new(conn, role: str, book: str, anchor: str, body: str, v, now: int) -> int:
